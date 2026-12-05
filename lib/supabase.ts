@@ -1,0 +1,42 @@
+import { createClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+const supabaseUrl: string =
+  process.env.NEXT_PUBLIC_SUPABASE_URL ?? "https://placeholder.supabase.co";
+const supabaseAnonKey: string =
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "placeholder-anon-key";
+
+export const isSupabaseConfigured: boolean = Boolean(
+  process.env.NEXT_PUBLIC_SUPABASE_URL &&
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+);
+
+export const supabase: SupabaseClient = createClient(
+  supabaseUrl,
+  supabaseAnonKey
+);
+
+export const PRINT_FILES_BUCKET = "print-files";
+
+export type PrintOrderFile = {
+  name: string;
+  path: string;
+  url: string;
+  size: number;
+  type: string;
+};
+
+export type PrintOrderStatus =
+  | "pending"
+  | "printing"
+  | "completed"
+  | "cancelled";
+
+export type PrintOrder = {
+  id: string;
+  order_code: string;
+  customer_name: string;
+  files: PrintOrderFile[];
+  status: PrintOrderStatus;
+  created_at: string;
+};
