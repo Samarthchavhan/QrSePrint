@@ -8,10 +8,13 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Image as ImageIcon,
   Inbox,
   Loader2,
+  Lock,
   Printer,
   QrCode,
   RefreshCw,
@@ -26,6 +29,9 @@ import {
 } from "lucide-react";
 import { supabase, PRINT_FILES_BUCKET } from "@/lib/supabase";
 import type { PrintOrder, PrintOrderFile } from "@/lib/supabase";
+
+const SHOP_PIN: string = process.env.NEXT_PUBLIC_SHOP_PIN || "Sai@1234";
+const UNLOCK_KEY = "qrseprint_shop_unlocked";
 
 type ShopFile = PrintOrderFile & {
   copies?: number;
@@ -50,6 +56,8 @@ type AdjustTarget = {
   orderId: string;
   file: ShopFile;
 };
+
+type AuthState = "checking" | "locked" | "unlocked";
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -292,6 +300,98 @@ function Badge({
     >
       {children}
     </span>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Password lock screen                                                */
+/* ------------------------------------------------------------------ */
+
+function LockScreen({ onUnlock }: { onUnlock: () => void }) {
+  const [password, setPassword] = useState<string>("");
+  const [showPassword, setShowPassword] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (password === SHOP_PIN) {
+      setError(null);
+      onUnlock();
+    } else {
+      setError("Wrong password. Please try again.");
+      setPassword("");
+    }
+  };
+
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-slate-100 px-4">
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-sm rounded-3xl bg-white p-7 shadow-xl ring-1 ring-slate-200"
+      >
+        <div className="flex flex-col items-center text-center">
+          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-600 text-white">
+            <Lock className="h-7 w-7" />
+          </div>
+          <h1 className="mt-4 text-xl font-extrabold leading-tight text-slate-900">
+            Krishna Telecom — Shop Access
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            QRsePrint · Enter the shop password to continue
+          </p>
+        </div>
+
+        <label
+          htmlFor="shop-password"
+          className="mt-6 block text-sm font-medium text-slate-700"
+        >
+          Password
+        </label>
+        <div className="relative mt-1.5">
+          <input
+            id="shop-password"
+            type={showPassword ? "text" : "password"}
+            value={password}
+            onChange={(e) => {
+              setPassword(e.target.value);
+              if (error) setError(null);
+            }}
+            autoComplete="current-password"
+            autoFocus
+            placeholder="Enter password"
+            className="h-12 w-full rounded-2xl border border-slate-200 bg-white pl-4 pr-12 text-base text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200"
+          />
+          <button
+            type="button"
+            onClick={() => setShowPassword((prev) => !prev)}
+            className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+            aria-label={showPassword ? "Hide password" : "Show password"}
+          >
+            {showPassword ? (
+              <EyeOff className="h-5 w-5" />
+            ) : (
+              <Eye className="h-5 w-5" />
+            )}
+          </button>
+        </div>
+
+        {error && (
+          <p className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </p>
+        )}
+
+        <button
+          type="submit"
+          disabled={password.length === 0}
+          className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 text-base font-bold text-white shadow-lg shadow-emerald-600/20 hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none"
+        >
+          <Lock className="h-5 w-5" />
+          Unlock Dashboard
+        </button>
+      </form>
+    </main>
   );
 }
 
@@ -673,10 +773,10 @@ function OrderCard({
 }
 
 /* ------------------------------------------------------------------ */
-/* Page                                                                */
+/* Dashboard (only mounted after unlock)                               */
 /* ------------------------------------------------------------------ */
 
-export default function ShopPage() {
+function ShopDashboard({ onLock }: { onLock: () => void }) {
   const [orders, setOrders] = useState<PrintOrder[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1041,7 +1141,7 @@ export default function ShopPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold ${
                 live === "live"
@@ -1086,6 +1186,14 @@ export default function ShopPage() {
               <QrCode className="h-4 w-4" />
               Counter QR
             </Link>
+            <button
+              type="button"
+              onClick={onLock}
+              className="flex h-9 items-center gap-1.5 rounded-xl bg-red-50 px-3 text-xs font-semibold text-red-700 hover:bg-red-100"
+            >
+              <Lock className="h-4 w-4" />
+              Lock
+            </button>
           </div>
         </div>
       </header>
@@ -1171,4 +1279,62 @@ export default function ShopPage() {
       )}
     </main>
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* Page (password gate)                                                */
+/* ------------------------------------------------------------------ */
+
+export default function ShopPage() {
+  const [auth, setAuth] = useState<AuthState>("checking");
+
+  useEffect(() => {
+    let unlocked = false;
+    try {
+      unlocked = window.localStorage.getItem(UNLOCK_KEY) === "true";
+    } catch {
+      unlocked = false;
+    }
+    setAuth(unlocked ? "unlocked" : "locked");
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === UNLOCK_KEY && e.newValue !== "true") {
+        setAuth("locked");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  const handleUnlock = () => {
+    try {
+      window.localStorage.setItem(UNLOCK_KEY, "true");
+    } catch {
+      // storage unavailable: stay unlocked for this session only
+    }
+    setAuth("unlocked");
+  };
+
+  const handleLock = () => {
+    try {
+      window.localStorage.removeItem(UNLOCK_KEY);
+    } catch {
+      // ignore
+    }
+    setAuth("locked");
+  };
+
+  if (auth === "checking") {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-100">
+        <Loader2 className="h-6 w-6 animate-spin text-slate-500" />
+      </main>
+    );
+  }
+
+  if (auth === "locked") {
+    return <LockScreen onUnlock={handleUnlock} />;
+  }
+
+  return <ShopDashboard onLock={handleLock} />;
 }
