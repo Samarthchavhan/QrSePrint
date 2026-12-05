@@ -1,0 +1,1122 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  FileText,
+  Image as ImageIcon,
+  Inbox,
+  Loader2,
+  Printer,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { supabase, PRINT_FILES_BUCKET } from "@/lib/supabase";
+import type { PrintOrder, PrintOrderFile } from "@/lib/supabase";
+
+type ShopFile = PrintOrderFile & {
+  copies?: number;
+  color?: string;
+  sides?: string;
+};
+
+type FileKind = {
+  isPdf: boolean;
+  isImage: boolean;
+  mime: string;
+};
+
+type LiveStatus = "connecting" | "live" | "offline";
+
+type Notice = {
+  kind: "error" | "success";
+  text: string;
+};
+
+type AdjustTarget = {
+  orderId: string;
+  file: ShopFile;
+};
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function getFiles(order: PrintOrder): ShopFile[] {
+  return Array.isArray(order.files) ? (order.files as ShopFile[]) : [];
+}
+
+function resolveKind(file: ShopFile): FileKind {
+  const type = (file.type || "").toLowerCase();
+  const name = (file.name || "").toLowerCase();
+
+  if (type === "application/pdf" || name.endsWith(".pdf")) {
+    return { isPdf: true, isImage: false, mime: "application/pdf" };
+  }
+  if (type === "image/png" || name.endsWith(".png")) {
+    return { isPdf: false, isImage: true, mime: "image/png" };
+  }
+  if (
+    type === "image/jpeg" ||
+    type === "image/jpg" ||
+    name.endsWith(".jpg") ||
+    name.endsWith(".jpeg")
+  ) {
+    return { isPdf: false, isImage: true, mime: "image/jpeg" };
+  }
+  if (type.startsWith("image/")) {
+    return { isPdf: false, isImage: true, mime: type };
+  }
+  return {
+    isPdf: false,
+    isImage: false,
+    mime: type || "application/octet-stream",
+  };
+}
+
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function sortNewestFirst(list: PrintOrder[]): PrintOrder[] {
+  return [...list].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not load the image."));
+    img.src = src;
+  });
+}
+
+async function fetchBlob(url: string, mime: string): Promise<Blob> {
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Could not download the file (error ${res.status}).`);
+  }
+  const blob = await res.blob();
+  return new Blob([blob], { type: mime });
+}
+
+async function rotateImageBlob(
+  blob: Blob,
+  degrees: number,
+  mime: string
+): Promise<Blob> {
+  const normalized = ((degrees % 360) + 360) % 360;
+  if (normalized === 0) return blob;
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImage(url);
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    const sideways = normalized % 180 !== 0;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = sideways ? h : w;
+    canvas.height = sideways ? w : h;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas is not supported in this browser.");
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((normalized * Math.PI) / 180);
+    ctx.drawImage(img, -w / 2, -h / 2);
+
+    const outMime = mime === "image/png" ? "image/png" : "image/jpeg";
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => {
+          if (result) resolve(result);
+          else reject(new Error("Could not rotate this image."));
+        },
+        outMime,
+        0.95
+      );
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Hidden-iframe printing                                              */
+/* ------------------------------------------------------------------ */
+
+let activePrintCleanup: (() => void) | null = null;
+
+function buildImageHtml(src: string): string {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>QRsePrint</title>
+<style>
+@page { size: A4; margin: 10mm; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #ffffff; }
+.sheet { width: 190mm; height: 275mm; overflow: hidden; }
+.sheet img { display: block; width: 100%; height: 100%; object-fit: contain; }
+</style>
+</head>
+<body>
+<div class="sheet"><img src="${src}" alt=""></div>
+</body>
+</html>`;
+}
+
+function printBlob(blob: Blob, mime: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (activePrintCleanup) {
+      activePrintCleanup();
+      activePrintCleanup = null;
+    }
+
+    const isPdf = mime === "application/pdf";
+    const objectUrl = URL.createObjectURL(blob);
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.setAttribute("title", "print-frame");
+    iframe.tabIndex = -1;
+    iframe.style.cssText =
+      "position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;";
+
+    let closeTimer: number | undefined;
+    let loadTimer: number | undefined;
+    let handled = false;
+
+    const cleanup = () => {
+      if (closeTimer !== undefined) window.clearTimeout(closeTimer);
+      if (loadTimer !== undefined) window.clearTimeout(loadTimer);
+      iframe.remove();
+      URL.revokeObjectURL(objectUrl);
+    };
+    activePrintCleanup = cleanup;
+
+    loadTimer = window.setTimeout(() => {
+      if (handled) return;
+      handled = true;
+      cleanup();
+      reject(new Error("The print frame took too long to load."));
+    }, 20000);
+
+    iframe.onload = async () => {
+      if (handled) return;
+      handled = true;
+      if (loadTimer !== undefined) window.clearTimeout(loadTimer);
+      try {
+        const win = iframe.contentWindow;
+        if (!win) throw new Error("Print frame is not available.");
+
+        if (isPdf) {
+          await wait(900);
+        } else {
+          const img = iframe.contentDocument?.images.item(0);
+          if (img) {
+            try {
+              await img.decode();
+            } catch {
+              // image already loaded or decode unsupported
+            }
+          }
+        }
+
+        win.focus();
+        win.print();
+        closeTimer = window.setTimeout(cleanup, 120000);
+        resolve();
+      } catch (e) {
+        cleanup();
+        reject(
+          e instanceof Error ? e : new Error("Could not open the print dialog.")
+        );
+      }
+    };
+
+    if (isPdf) {
+      iframe.src = objectUrl;
+    } else {
+      iframe.srcdoc = buildImageHtml(objectUrl);
+    }
+    document.body.appendChild(iframe);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Audio                                                               */
+/* ------------------------------------------------------------------ */
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return w.AudioContext ?? w.webkitAudioContext ?? null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Small UI pieces                                                     */
+/* ------------------------------------------------------------------ */
+
+function Badge({
+  children,
+  tone,
+}: {
+  children: React.ReactNode;
+  tone: "dark" | "gray" | "color" | "blue";
+}) {
+  const styles: Record<typeof tone, string> = {
+    dark: "bg-slate-900 text-white",
+    gray: "bg-slate-100 text-slate-700",
+    color: "bg-fuchsia-100 text-fuchsia-700",
+    blue: "bg-sky-100 text-sky-700",
+  };
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-bold ${styles[tone]}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Adjust / Rotate preview modal                                       */
+/* ------------------------------------------------------------------ */
+
+function AdjustModal({
+  file,
+  onClose,
+}: {
+  file: ShopFile;
+  onClose: () => void;
+}) {
+  const kind = resolveKind(file);
+  const [source, setSource] = useState<Blob | null>(null);
+  const [rotation, setRotation] = useState<number>(0);
+  const [rotated, setRotated] = useState<{ blob: Blob; url: string } | null>(
+    null
+  );
+  const [loading, setLoading] = useState<boolean>(true);
+  const [printing, setPrinting] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const urlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchBlob(file.url, kind.mime)
+      .then((blob) => {
+        if (!cancelled) setSource(blob);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : "Could not load the image.");
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [file.url, kind.mime]);
+
+  useEffect(() => {
+    if (!source) return;
+    let cancelled = false;
+    setLoading(true);
+    rotateImageBlob(source, rotation, kind.mime)
+      .then((blob) => {
+        if (cancelled) return;
+        const url = URL.createObjectURL(blob);
+        const old = urlRef.current;
+        urlRef.current = url;
+        setRotated({ blob, url });
+        setLoading(false);
+        if (old) URL.revokeObjectURL(old);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setError(e instanceof Error ? e.message : "Could not rotate the image.");
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [source, rotation, kind.mime]);
+
+  useEffect(() => {
+    return () => {
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const rotate = (delta: number) => {
+    setInfo(null);
+    setError(null);
+    setRotation((prev) => (((prev + delta) % 360) + 360) % 360);
+  };
+
+  const handlePrint = async () => {
+    if (!rotated || printing) return;
+    setPrinting(true);
+    setError(null);
+    setInfo(null);
+    try {
+      await printBlob(rotated.blob, kind.mime);
+      setInfo("Print dialog opened.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not print this image.");
+    } finally {
+      setPrinting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Adjust and rotate image"
+    >
+      <div className="flex max-h-full w-full max-w-xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900">Adjust / Rotate</p>
+            <p className="truncate text-xs text-slate-500">{file.name}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
+            aria-label="Close"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="flex flex-1 items-center justify-center overflow-auto bg-slate-200 p-4">
+          <div
+            className="relative bg-white shadow-lg"
+            style={{
+              aspectRatio: "210 / 297",
+              height: "58vh",
+              maxWidth: "100%",
+              padding: "4.8%",
+            }}
+          >
+            {rotated ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={rotated.url}
+                alt={file.name}
+                className="h-full w-full object-contain"
+              />
+            ) : null}
+            {loading && (
+              <div className="absolute inset-0 flex items-center justify-center bg-white/70">
+                <Loader2 className="h-6 w-6 animate-spin text-slate-500" />
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-3 px-5 py-4">
+          {error && (
+            <p className="flex items-start gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{error}</span>
+            </p>
+          )}
+          {info && (
+            <p className="flex items-start gap-2 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-700">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{info}</span>
+            </p>
+          )}
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => rotate(-90)}
+              disabled={!source || loading}
+              className="flex h-11 items-center justify-center gap-2 rounded-xl bg-slate-100 text-sm font-semibold text-slate-800 hover:bg-slate-200 disabled:opacity-50"
+            >
+              <RotateCcw className="h-4 w-4" />
+              Rotate 90° Left
+            </button>
+            <button
+              type="button"
+              onClick={() => rotate(90)}
+              disabled={!source || loading}
+              className="flex h-11 items-center justify-center gap-2 rounded-xl bg-slate-100 text-sm font-semibold text-slate-800 hover:bg-slate-200 disabled:opacity-50"
+            >
+              <RotateCw className="h-4 w-4" />
+              Rotate 90° Right
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            disabled={!rotated || loading || printing}
+            className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+          >
+            {printing ? (
+              <Loader2 className="h-5 w-5 animate-spin" />
+            ) : (
+              <Printer className="h-5 w-5" />
+            )}
+            Print Fit to A4
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Order card                                                          */
+/* ------------------------------------------------------------------ */
+
+function OrderCard({
+  order,
+  fresh,
+  busyKey,
+  deleting,
+  onPrint,
+  onAdjust,
+  onDone,
+}: {
+  order: PrintOrder;
+  fresh: boolean;
+  busyKey: string | null;
+  deleting: boolean;
+  onPrint: (order: PrintOrder, file: ShopFile, index: number) => void;
+  onAdjust: (order: PrintOrder, file: ShopFile) => void;
+  onDone: (order: PrintOrder) => void;
+}) {
+  const files = getFiles(order);
+
+  return (
+    <article
+      className={`rounded-3xl bg-white p-5 shadow-sm ring-1 transition ${
+        fresh ? "ring-4 ring-emerald-400" : "ring-slate-200"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">
+            Order Code
+          </p>
+          <p className="text-5xl font-black leading-none tracking-widest text-emerald-600">
+            {order.order_code}
+          </p>
+        </div>
+        <div className="text-right">
+          {fresh && (
+            <span className="mb-1 inline-block rounded-full bg-emerald-500 px-2.5 py-0.5 text-xs font-bold text-white">
+              NEW
+            </span>
+          )}
+          <p className="text-base font-bold text-slate-900">
+            {order.customer_name}
+          </p>
+          <p className="text-xs text-slate-500">{formatTime(order.created_at)}</p>
+        </div>
+      </div>
+
+      <ul className="mt-4 space-y-3">
+        {files.length === 0 && (
+          <li className="rounded-xl bg-slate-50 p-3 text-sm text-slate-500">
+            This order has no files.
+          </li>
+        )}
+        {files.map((file, index) => {
+          const kind = resolveKind(file);
+          const canPrint = kind.isPdf || kind.isImage;
+          const copies =
+            typeof file.copies === "number" && file.copies > 0
+              ? Math.floor(file.copies)
+              : 1;
+          const isColor = file.color === "Color";
+          const isDouble = file.sides === "Double";
+          const key = `${order.id}:${index}`;
+          const printing = busyKey === key;
+          const size = formatSize(file.size);
+
+          return (
+            <li
+              key={`${file.path}-${index}`}
+              className="rounded-2xl border border-slate-200 bg-slate-50 p-3"
+            >
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-slate-500 ring-1 ring-slate-200">
+                  {kind.isImage ? (
+                    <ImageIcon className="h-5 w-5 text-sky-600" />
+                  ) : (
+                    <FileText className="h-5 w-5 text-red-500" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold text-slate-900">
+                    {file.name}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {kind.isPdf ? "PDF" : kind.isImage ? "Image" : "File"}
+                    {size ? ` · ${size}` : ""}
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <Badge tone="dark">
+                      {copies} {copies === 1 ? "copy" : "copies"}
+                    </Badge>
+                    <Badge tone={isColor ? "color" : "gray"}>
+                      {isColor ? "Color" : "B&W"}
+                    </Badge>
+                    <Badge tone="blue">
+                      {isDouble ? "Double side" : "Single side"}
+                    </Badge>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onPrint(order, file, index)}
+                  disabled={!canPrint || busyKey !== null || deleting}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {printing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Printer className="h-4 w-4" />
+                  )}
+                  Print File
+                </button>
+                {kind.isImage && (
+                  <button
+                    type="button"
+                    onClick={() => onAdjust(order, file)}
+                    disabled={deleting}
+                    className="inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-sm font-semibold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RotateCw className="h-4 w-4" />
+                    Adjust / Rotate
+                  </button>
+                )}
+                <a
+                  href={file.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold text-slate-600 hover:bg-slate-200"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                  Open
+                </a>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      <button
+        type="button"
+        onClick={() => onDone(order)}
+        disabled={deleting || busyKey !== null}
+        className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-slate-900 text-base font-bold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {deleting ? (
+          <>
+            <Loader2 className="h-5 w-5 animate-spin" />
+            Deleting files…
+          </>
+        ) : (
+          <>
+            <Trash2 className="h-5 w-5" />
+            Done &amp; Delete Files
+          </>
+        )}
+      </button>
+    </article>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Page                                                                */
+/* ------------------------------------------------------------------ */
+
+export default function ShopPage() {
+  const [orders, setOrders] = useState<PrintOrder[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [live, setLive] = useState<LiveStatus>("connecting");
+  const [soundOn, setSoundOn] = useState<boolean>(true);
+  const [freshIds, setFreshIds] = useState<Set<string>>(new Set());
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [adjust, setAdjust] = useState<AdjustTarget | null>(null);
+
+  const ordersRef = useRef<PrintOrder[]>([]);
+  const soundOnRef = useRef<boolean>(true);
+  const audioRef = useRef<AudioContext | null>(null);
+
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
+
+  useEffect(() => {
+    soundOnRef.current = soundOn;
+  }, [soundOn]);
+
+  const ensureAudio = useCallback((): AudioContext | null => {
+    if (!audioRef.current) {
+      const Ctor = getAudioContextCtor();
+      if (!Ctor) return null;
+      try {
+        audioRef.current = new Ctor();
+      } catch {
+        return null;
+      }
+    }
+    const ctx = audioRef.current;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
+    return ctx;
+  }, []);
+
+  const playBeep = useCallback(() => {
+    if (!soundOnRef.current) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+
+    const play = () => {
+      const now = ctx.currentTime;
+      [880, 1174.66].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const t0 = now + i * 0.16;
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.14);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.15);
+      });
+    };
+
+    if (ctx.state === "suspended") {
+      ctx
+        .resume()
+        .then(play)
+        .catch(() => undefined);
+    } else {
+      play();
+    }
+  }, [ensureAudio]);
+
+  useEffect(() => {
+    const unlock = () => {
+      ensureAudio();
+    };
+    window.addEventListener("pointerdown", unlock, { once: true });
+    window.addEventListener("keydown", unlock, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, [ensureAudio]);
+
+  useEffect(() => {
+    return () => {
+      if (activePrintCleanup) {
+        activePrintCleanup();
+        activePrintCleanup = null;
+      }
+      const ctx = audioRef.current;
+      audioRef.current = null;
+      if (ctx) void ctx.close().catch(() => undefined);
+    };
+  }, []);
+
+  const fetchOrders = useCallback(async () => {
+    const { data, error } = await supabase
+      .from("print_orders")
+      .select("*")
+      .eq("status", "pending")
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      setLoadError(error.message);
+      setLoading(false);
+      return;
+    }
+    setLoadError(null);
+    setOrders(sortNewestFirst((data ?? []) as PrintOrder[]));
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void fetchOrders();
+
+    const channel = supabase
+      .channel("shop-live-queue")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "print_orders" },
+        (payload: RealtimePostgresChangesPayload<PrintOrder>) => {
+          if (payload.eventType === "INSERT") {
+            const row = payload.new;
+            if (row.status !== "pending") return;
+            if (ordersRef.current.some((o) => o.id === row.id)) return;
+
+            playBeep();
+            setOrders((prev) =>
+              prev.some((o) => o.id === row.id)
+                ? prev
+                : sortNewestFirst([...prev, row])
+            );
+            setFreshIds((prev) => new Set(prev).add(row.id));
+            window.setTimeout(() => {
+              setFreshIds((prev) => {
+                const next = new Set(prev);
+                next.delete(row.id);
+                return next;
+              });
+            }, 8000);
+          } else if (payload.eventType === "UPDATE") {
+            const row = payload.new;
+            if (row.status !== "pending") {
+              setOrders((prev) => prev.filter((o) => o.id !== row.id));
+            } else {
+              setOrders((prev) =>
+                prev.some((o) => o.id === row.id)
+                  ? prev.map((o) => (o.id === row.id ? row : o))
+                  : sortNewestFirst([...prev, row])
+              );
+            }
+          } else if (payload.eventType === "DELETE") {
+            const oldId = payload.old.id;
+            if (oldId) {
+              setOrders((prev) => prev.filter((o) => o.id !== oldId));
+            }
+          }
+        }
+      )
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          setLive("live");
+          void fetchOrders();
+        } else if ((status as string) === "CONNECTING" || (status as string) === "JOINING") {
+          setLive("connecting");
+        } else {
+          setLive("offline");
+        }
+      });
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [fetchOrders, playBeep]);
+
+  const handlePrint = async (
+    order: PrintOrder,
+    file: ShopFile,
+    index: number
+  ) => {
+    if (busyKey) return;
+    const kind = resolveKind(file);
+    if (!kind.isPdf && !kind.isImage) {
+      setNotice({
+        kind: "error",
+        text: `"${file.name}" is not a PDF or image. Use Open instead.`,
+      });
+      return;
+    }
+
+    setBusyKey(`${order.id}:${index}`);
+    setNotice(null);
+    try {
+      const blob = await fetchBlob(file.url, kind.mime);
+      await printBlob(blob, kind.mime);
+      setNotice({
+        kind: "success",
+        text: `Print dialog opened for "${file.name}".`,
+      });
+    } catch (e) {
+      setNotice({
+        kind: "error",
+        text: e instanceof Error ? e.message : "Could not print this file.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDone = async (order: PrintOrder) => {
+    if (deletingId) return;
+    const ok = window.confirm(
+      `Delete all files for order ${order.order_code} and mark it as done?`
+    );
+    if (!ok) return;
+
+    setDeletingId(order.id);
+    setNotice(null);
+    try {
+      const paths = getFiles(order)
+        .map((f) => f.path)
+        .filter((p): p is string => typeof p === "string" && p.length > 0);
+
+      if (paths.length > 0) {
+        const { error: removeError } = await supabase.storage
+          .from(PRINT_FILES_BUCKET)
+          .remove(paths);
+        if (removeError) {
+          throw new Error(`Could not delete files: ${removeError.message}`);
+        }
+      }
+
+      const { data, error: updateError } = await supabase
+        .from("print_orders")
+        .update({ status: "completed" })
+        .eq("id", order.id)
+        .select("id");
+
+      if (updateError) {
+        throw new Error(`Could not update the order: ${updateError.message}`);
+      }
+      if (!data || data.length === 0) {
+        throw new Error(
+          "The order could not be updated. Check your Supabase update policy."
+        );
+      }
+
+      setOrders((prev) => prev.filter((o) => o.id !== order.id));
+      setAdjust((prev) => (prev && prev.orderId === order.id ? null : prev));
+      setNotice({
+        kind: "success",
+        text: `Order ${order.order_code} completed and files deleted.`,
+      });
+    } catch (e) {
+      setNotice({
+        kind: "error",
+        text: e instanceof Error ? e.message : "Something went wrong.",
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const toggleSound = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    soundOnRef.current = next;
+    if (next) {
+      playBeep();
+    }
+  };
+
+  const liveLabel =
+    live === "live" ? "Live" : live === "connecting" ? "Connecting…" : "Offline";
+
+  return (
+    <main className="min-h-screen bg-slate-100">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white">
+              <Printer className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold leading-tight text-slate-900">
+                QRsePrint — Shop Queue
+              </h1>
+              <p className="text-xs text-slate-500">
+                {orders.length} pending {orders.length === 1 ? "order" : "orders"}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold ${
+                live === "live"
+                  ? "bg-emerald-100 text-emerald-700"
+                  : live === "connecting"
+                  ? "bg-amber-100 text-amber-700"
+                  : "bg-red-100 text-red-700"
+              }`}
+            >
+              {live === "offline" ? (
+                <WifiOff className="h-3.5 w-3.5" />
+              ) : (
+                <Wifi className="h-3.5 w-3.5" />
+              )}
+              {liveLabel}
+            </span>
+            <button
+              type="button"
+              onClick={toggleSound}
+              className="flex h-9 items-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+              aria-pressed={soundOn}
+            >
+              {soundOn ? (
+                <Volume2 className="h-4 w-4" />
+              ) : (
+                <VolumeX className="h-4 w-4" />
+              )}
+              Sound {soundOn ? "on" : "off"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void fetchOrders()}
+              className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200"
+              aria-label="Refresh orders"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+            <Link
+              href="/qr"
+              className="flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800"
+            >
+              <QrCode className="h-4 w-4" />
+              Counter QR
+            </Link>
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-5xl px-4 py-5">
+        {notice && (
+          <div
+            className={`mb-4 flex items-start justify-between gap-3 rounded-2xl p-3 text-sm ${
+              notice.kind === "error"
+                ? "bg-red-50 text-red-700"
+                : "bg-emerald-50 text-emerald-700"
+            }`}
+            role="status"
+          >
+            <span className="flex items-start gap-2">
+              {notice.kind === "error" ? (
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <span>{notice.text}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="shrink-0 rounded-full p-1 hover:bg-black/5"
+              aria-label="Dismiss"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {loadError && (
+          <div className="mb-4 flex items-start gap-2 rounded-2xl bg-red-50 p-3 text-sm text-red-700">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>Could not load orders: {loadError}</span>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center justify-center py-24 text-slate-500">
+            <Loader2 className="h-6 w-6 animate-spin" />
+          </div>
+        ) : orders.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-3xl bg-white px-6 py-20 text-center shadow-sm">
+            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-slate-100 text-slate-400">
+              <Inbox className="h-7 w-7" />
+            </div>
+            <p className="mt-4 text-lg font-bold text-slate-900">
+              No pending orders
+            </p>
+            <p className="mt-1 text-sm text-slate-500">
+              New orders will appear here instantly.
+            </p>
+          </div>
+        ) : (
+          <div className="grid gap-4 lg:grid-cols-2">
+            {orders.map((order) => (
+              <OrderCard
+                key={order.id}
+                order={order}
+                fresh={freshIds.has(order.id)}
+                busyKey={busyKey}
+                deleting={deletingId === order.id}
+                onPrint={handlePrint}
+                onAdjust={(o, file) =>
+                  setAdjust({ orderId: o.id, file })
+                }
+                onDone={handleDone}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {adjust && (
+        <AdjustModal
+          key={`${adjust.orderId}:${adjust.file.path}`}
+          file={adjust.file}
+          onClose={() => setAdjust(null)}
+        />
+      )}
+    </main>
+  );
+}
