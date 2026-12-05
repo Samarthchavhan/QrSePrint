@@ -48,7 +48,7 @@ export default function QrPosterPage() {
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div>
             <p className="text-sm font-bold text-slate-900">
-              Counter Poster (A4)
+              Krishna Telecom — QRsePrint · Counter Poster (A4)
             </p>
             <p className="text-xs text-slate-500">
               In the print dialog choose A4 and turn off headers and footers.
@@ -73,7 +73,7 @@ export default function QrPosterPage() {
               <Printer className="h-7 w-7" />
             </div>
             <span className="text-3xl font-black tracking-tight text-slate-900">
-              QRsePrint
+              Krishna Telecom — QRsePrint
             </span>
           </div>
 
@@ -125,7 +125,8 @@ export default function QrPosterPage() {
           </div>
 
           <p className="mt-auto pt-6 text-center text-sm font-medium text-slate-500">
-            Supports PDF, JPG and PNG · Your files are deleted after printing
+            Krishna Telecom · Supports PDF, JPG and PNG · Your files are deleted
+            after printing
           </p>
         </section>
       </div>
