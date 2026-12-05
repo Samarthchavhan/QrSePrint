@@ -111,6 +111,14 @@ function sortNewestFirst(list: PrintOrder[]): PrintOrder[] {
   );
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
@@ -139,6 +147,69 @@ function triggerDownload(blob: Blob, filename: string): void {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+/**
+ * Writes a minimal, margin-free page into an already-opened popup window,
+ * waits for the image to load, then opens the print dialog.
+ */
+function printImageInWindow(
+  win: Window,
+  imageUrl: string,
+  title: string
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const doc = win.document;
+      doc.open();
+      doc.write(`<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(title)}</title>
+<style>
+@page { margin: 0; }
+html { margin: 0; padding: 0; background: #ffffff; }
+body {
+  margin: 0;
+  padding: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+  background: #ffffff;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+img { max-width: 100%; max-height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body></body>
+</html>`);
+      doc.close();
+
+      const img = doc.createElement("img");
+      img.alt = "";
+      img.onload = () => {
+        try {
+          win.focus();
+          win.print();
+          resolve();
+        } catch (e) {
+          reject(
+            e instanceof Error ? e : new Error("Could not open the print dialog.")
+          );
+        }
+      };
+      img.onerror = () => reject(new Error("Could not load the image to print."));
+      img.src = imageUrl;
+      doc.body.appendChild(img);
+    } catch (e) {
+      reject(
+        e instanceof Error ? e : new Error("Could not prepare the print window.")
+      );
+    }
+  });
 }
 
 async function rotateImageBlob(
@@ -426,6 +497,7 @@ function OrderCard({
   busyKey,
   deleting,
   onOpen,
+  onPrintNow,
   onDownload,
   onAdjust,
   onDone,
@@ -435,6 +507,7 @@ function OrderCard({
   busyKey: string | null;
   deleting: boolean;
   onOpen: (file: ShopFile) => void;
+  onPrintNow: (order: PrintOrder, file: ShopFile, index: number) => void;
   onDownload: (order: PrintOrder, file: ShopFile, index: number) => void;
   onAdjust: (order: PrintOrder, file: ShopFile) => void;
   onDone: (order: PrintOrder) => void;
@@ -477,6 +550,7 @@ function OrderCard({
         )}
         {files.map((file, index) => {
           const kind = resolveKind(file);
+          const canPrint = kind.isPdf || kind.isImage;
           const copies =
             typeof file.copies === "number" && file.copies > 0
               ? Math.floor(file.copies)
@@ -484,7 +558,8 @@ function OrderCard({
           const isColor = file.color === "Color";
           const isDouble = file.sides === "Double";
           const key = `${order.id}:${index}`;
-          const downloading = busyKey === key;
+          const printing = busyKey === `${key}:print`;
+          const downloading = busyKey === `${key}:download`;
           const size = formatSize(file.size);
 
           return (
@@ -525,25 +600,38 @@ function OrderCard({
               <div className="mt-3 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => onOpen(file)}
-                  disabled={deleting}
-                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-sm font-semibold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100 disabled:opacity-50"
+                  onClick={() => onPrintNow(order, file, index)}
+                  disabled={!canPrint || busyKey !== null || deleting}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  <ExternalLink className="h-4 w-4" />
-                  Open File
+                  {printing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Printer className="h-4 w-4" />
+                  )}
+                  Print Now
                 </button>
                 <button
                   type="button"
                   onClick={() => onDownload(order, file, index)}
                   disabled={busyKey !== null || deleting}
-                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-sm font-semibold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {downloading ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <Download className="h-4 w-4" />
                   )}
-                  Download to Print
+                  Download
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpen(file)}
+                  disabled={deleting}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl px-3 text-sm font-semibold text-slate-600 hover:bg-slate-200 disabled:opacity-50"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                  Open File
                 </button>
                 {kind.isImage && (
                   <button
@@ -773,6 +861,74 @@ export default function ShopPage() {
     }
   };
 
+  const handlePrintNow = async (
+    order: PrintOrder,
+    file: ShopFile,
+    index: number
+  ) => {
+    if (busyKey) return;
+    const kind = resolveKind(file);
+    if (!kind.isPdf && !kind.isImage) {
+      setNotice({
+        kind: "error",
+        text: `"${file.name}" is not a PDF or image. Use Download instead.`,
+      });
+      return;
+    }
+
+    // Open the window synchronously inside the click so pop-up blockers allow it.
+    const win = window.open("", "_blank");
+    if (!win) {
+      setNotice({
+        kind: "error",
+        text: "Your browser blocked the print window. Allow pop-ups for this site and try again.",
+      });
+      return;
+    }
+    try {
+      win.document.title = "Loading…";
+      win.document.body.style.cssText =
+        "margin:0;font-family:system-ui,sans-serif;color:#64748b;display:flex;align-items:center;justify-content:center;height:100vh;";
+      win.document.body.textContent = "Loading file…";
+    } catch {
+      // loading text is optional
+    }
+
+    setBusyKey(`${order.id}:${index}:print`);
+    setNotice(null);
+    try {
+      const blob = await fetchBlob(file.url, kind.mime);
+      const blobUrl = URL.createObjectURL(blob);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000);
+
+      if (kind.isPdf) {
+        win.location.href = blobUrl;
+        setNotice({
+          kind: "success",
+          text: `Opened "${file.name}". Press the print button in the PDF viewer.`,
+        });
+      } else {
+        await printImageInWindow(win, blobUrl, file.name);
+        setNotice({
+          kind: "success",
+          text: `Print dialog opened for "${file.name}".`,
+        });
+      }
+    } catch (e) {
+      try {
+        win.close();
+      } catch {
+        // ignore
+      }
+      setNotice({
+        kind: "error",
+        text: e instanceof Error ? e.message : "Could not print this file.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleDownload = async (
     order: PrintOrder,
     file: ShopFile,
@@ -781,14 +937,14 @@ export default function ShopPage() {
     if (busyKey) return;
     const kind = resolveKind(file);
 
-    setBusyKey(`${order.id}:${index}`);
+    setBusyKey(`${order.id}:${index}:download`);
     setNotice(null);
     try {
       const blob = await fetchBlob(file.url, kind.mime);
       triggerDownload(blob, file.name);
       setNotice({
         kind: "success",
-        text: `Downloaded "${file.name}". Open it from your Downloads and print.`,
+        text: `Downloaded "${file.name}".`,
       });
     } catch (e) {
       setNotice({
@@ -996,6 +1152,7 @@ export default function ShopPage() {
                 busyKey={busyKey}
                 deleting={deletingId === order.id}
                 onOpen={handleOpen}
+                onPrintNow={handlePrintNow}
                 onDownload={handleDownload}
                 onAdjust={(o, file) => setAdjust({ orderId: o.id, file })}
                 onDone={handleDone}
