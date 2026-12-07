@@ -39,4 +39,16 @@ export type PrintOrder = {
   files: PrintOrderFile[];
   status: PrintOrderStatus;
   created_at: string;
+  shop_slug: string;
 };
+
+export interface ShopAccount {
+  id: string;
+  created_at: string;
+  slug: string;
+  shop_name: string;
+  owner_name: string | null;
+  passcode: string;
+  monthly_fee: number;
+  is_active: boolean;
+}
