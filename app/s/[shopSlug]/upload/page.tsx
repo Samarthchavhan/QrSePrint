@@ -8,22 +8,30 @@ import {
   FileText,
   ImageIcon,
   Loader2,
+  Lock,
   Send,
   Trash2,
   Upload,
 } from "lucide-react";
 import { supabase, PRINT_FILES_BUCKET } from "@/lib/supabase";
-import type { PrintOrderFile, ShopAccount } from "@/lib/supabase";
+import type {
+  PageLayoutOption,
+  PrintOrderFile,
+  ShopAccount,
+} from "@/lib/supabase";
 
 type FileItem = {
   id: string;
   file: File;
   previewUrl: string | null;
   isImage: boolean;
+  layout: PageLayoutOption;
+  pdfPassword: string;
 };
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 const MAX_CODE_ATTEMPTS = 8;
+const LAYOUT_OPTIONS: PageLayoutOption[] = ["1/1", "1/2", "1/4", "1/6", "1/8"];
 
 function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -42,6 +50,12 @@ function resolveMime(file: File): string | null {
   if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
   if (name.endsWith(".png")) return "image/png";
   return null;
+}
+
+function isPdf(file: File): boolean {
+  return (
+    file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")
+  );
 }
 
 function formatSize(bytes: number): string {
@@ -152,6 +166,8 @@ export default function ShopUploadPage() {
         file,
         previewUrl: isImage ? URL.createObjectURL(file) : null,
         isImage,
+        layout: "1/1",
+        pdfPassword: "",
       });
     });
 
@@ -161,6 +177,12 @@ export default function ShopUploadPage() {
       setItems((prev) => [...prev, ...accepted]);
     }
     if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const updateItem = (id: string, patch: Partial<FileItem>) => {
+    setItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, ...patch } : it))
+    );
   };
 
   const removeItem = (id: string) => {
@@ -199,7 +221,8 @@ export default function ShopUploadPage() {
       const records: PrintOrderFile[] = [];
 
       for (let i = 0; i < items.length; i++) {
-        const file = items[i].file;
+        const item = items[i];
+        const file = item.file;
         setProgress(`Uploading file ${i + 1} of ${items.length}…`);
 
         const path = `${shop.slug}/${Date.now()}-${Math.random()
@@ -232,6 +255,10 @@ export default function ShopUploadPage() {
           url: urlData.publicUrl,
           size: file.size,
           type: mime,
+          layout: item.layout,
+          ...(item.pdfPassword.trim()
+            ? { pdfPassword: item.pdfPassword.trim() }
+            : {}),
         });
       }
 
@@ -422,43 +449,95 @@ export default function ShopUploadPage() {
               {items.map((item) => (
                 <article
                   key={item.id}
-                  className="flex items-center gap-3 rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-100"
+                  className="rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-100"
                 >
-                  <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-100">
-                    {item.isImage && item.previewUrl ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={item.previewUrl}
-                        alt={item.file.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <FileText className="h-6 w-6 text-red-500" />
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-100">
+                      {item.isImage && item.previewUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={item.previewUrl}
+                          alt={item.file.name}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <FileText className="h-6 w-6 text-red-500" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">
+                        {item.file.name}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                        {item.isImage ? (
+                          <ImageIcon className="h-3.5 w-3.5" />
+                        ) : (
+                          <FileText className="h-3.5 w-3.5" />
+                        )}
+                        {item.isImage ? "Image" : "PDF"} ·{" "}
+                        {formatSize(item.file.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeItem(item.id)}
+                      disabled={submitting}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-slate-400 active:bg-red-50 active:text-red-500 disabled:opacity-50"
+                      aria-label={`Remove ${item.file.name}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-3 border-t border-slate-100 pt-3">
+                    <p className="mb-1.5 text-xs font-semibold text-slate-700">
+                      Page Layout
+                    </p>
+                    <div
+                      className="flex rounded-xl bg-slate-100 p-1"
+                      role="group"
+                      aria-label={`Page layout for ${item.file.name}`}
+                    >
+                      {LAYOUT_OPTIONS.map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => updateItem(item.id, { layout: option })}
+                          disabled={submitting}
+                          aria-pressed={item.layout === option}
+                          className={`flex-1 rounded-lg px-1 py-2 text-sm font-bold transition disabled:opacity-60 ${
+                            item.layout === option
+                              ? "bg-emerald-600 text-white shadow-sm"
+                              : "text-slate-600 active:bg-slate-200"
+                          }`}
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-slate-500">
+                      1/1 Full · 1/4 Four-on-1 · 1/8 Eight-on-1
+                    </p>
+
+                    {isPdf(item.file) && (
+                      <div className="relative mt-3">
+                        <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          value={item.pdfPassword}
+                          onChange={(e) =>
+                            updateItem(item.id, { pdfPassword: e.target.value })
+                          }
+                          disabled={submitting}
+                          maxLength={60}
+                          autoComplete="off"
+                          placeholder="PDF Password (if locked, e.g. Aadhaar)"
+                          aria-label={`PDF password for ${item.file.name}`}
+                          className="h-10 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 disabled:opacity-60"
+                        />
+                      </div>
                     )}
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold">
-                      {item.file.name}
-                    </p>
-                    <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
-                      {item.isImage ? (
-                        <ImageIcon className="h-3.5 w-3.5" />
-                      ) : (
-                        <FileText className="h-3.5 w-3.5" />
-                      )}
-                      {item.isImage ? "Image" : "PDF"} ·{" "}
-                      {formatSize(item.file.size)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removeItem(item.id)}
-                    disabled={submitting}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-slate-400 active:bg-red-50 active:text-red-500 disabled:opacity-50"
-                    aria-label={`Remove ${item.file.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
                 </article>
               ))}
             </section>

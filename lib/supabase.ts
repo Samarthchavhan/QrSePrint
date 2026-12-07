@@ -18,12 +18,16 @@ export const supabase: SupabaseClient = createClient(
 
 export const PRINT_FILES_BUCKET = "print-files";
 
+export type PageLayoutOption = "1/1" | "1/2" | "1/4" | "1/6" | "1/8";
+
 export type PrintOrderFile = {
   name: string;
   path: string;
   url: string;
   size: number;
   type: string;
+  layout?: PageLayoutOption;
+  pdfPassword?: string;
 };
 
 export type PrintOrderStatus =
