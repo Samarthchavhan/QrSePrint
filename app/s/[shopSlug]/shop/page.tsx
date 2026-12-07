@@ -1,14 +1,16 @@
-"use client";
+'use client';
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
-import { useParams } from "next/navigation";
-import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
+import { useCallback, useEffect, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { useParams } from 'next/navigation';
 import {
   AlertTriangle,
   BookOpen,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
+  ExternalLink,
   FileText,
   Loader2,
   Lock,
@@ -17,736 +19,618 @@ import {
   QrCode,
   RefreshCw,
   Trash2,
-} from "lucide-react";
-import { supabase, PRINT_FILES_BUCKET } from "@/lib/supabase";
-import type { PrintOrder, ShopAccount } from "@/lib/supabase";
+  X,
+} from 'lucide-react';
+import { supabase, PRINT_FILES_BUCKET } from '@/lib/supabase';
+import type { PageLayoutOption, PrintOrder, PrintOrderFile, ShopAccount } from '@/lib/supabase';
 
-type FileRecord = PrintOrder["files"][number];
-
-type Toast = {
-  kind: "success" | "error";
-  text: string;
+const LAYOUT_GRID: Record<PageLayoutOption, { cols: number; rows: number }> = {
+  '1/1': { cols: 1, rows: 1 },
+  '1/2': { cols: 1, rows: 2 },
+  '1/4': { cols: 2, rows: 2 },
+  '1/6': { cols: 2, rows: 3 },
+  '1/8': { cols: 2, rows: 4 },
 };
 
-type LiveStatus = "connecting" | "live" | "offline";
+type LiveState = 'live' | 'connecting' | 'offline';
 
-const ACTIVE_STATUSES: string[] = ["pending", "printing"];
-
-function authKey(slug: string): string {
-  return `qrseprint_shop_auth_${slug}`;
+function isPdfFile(file: PrintOrderFile): boolean {
+  return (file.type || '') === 'application/pdf' || (file.name || '').toLowerCase().endsWith('.pdf');
 }
 
-function isPdfFile(file: FileRecord): boolean {
-  return (
-    (file.type || "").toLowerCase() === "application/pdf" ||
-    (file.name || "").toLowerCase().endsWith(".pdf")
-  );
+function isImageFile(file: PrintOrderFile): boolean {
+  return (file.type || '').startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name || '');
 }
 
-function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(undefined, {
-    day: "numeric",
-    month: "short",
-    hour: "numeric",
-    minute: "2-digit",
+function formatTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
   });
 }
 
-function sortOldestFirst(list: PrintOrder[]): PrintOrder[] {
-  return [...list].sort(
-    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-  );
-}
-
-function getFiles(order: PrintOrder): FileRecord[] {
-  return Array.isArray(order.files) ? order.files : [];
-}
-
-async function fetchBlob(url: string, mime: string): Promise<Blob> {
-  const res = await fetch(url, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`Could not download the file (error ${res.status}).`);
-  }
-  const blob = await res.blob();
-  return new Blob([blob], { type: mime });
-}
-
-function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
-}
-
-function StatusCard({ title, message }: { title: string; message: string }) {
+function CenterMessage({
+  icon,
+  title,
+  body,
+}: {
+  icon: ReactNode;
+  title: string;
+  body: string;
+}) {
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-900">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-7 text-center shadow-lg">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-600">
-          <AlertTriangle className="h-7 w-7" />
+    <main className="flex min-h-screen items-center justify-center bg-slate-100 px-6">
+      <div className="w-full max-w-sm rounded-2xl bg-white p-8 text-center shadow-sm ring-1 ring-slate-200">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-slate-100 text-slate-700">
+          {icon}
         </div>
-        <h1 className="mt-4 text-xl font-extrabold leading-tight">{title}</h1>
-        <p className="mt-2 text-sm text-slate-500">{message}</p>
+        <h1 className="text-xl font-semibold text-slate-900">{title}</h1>
+        <p className="mt-2 text-sm leading-relaxed text-slate-600">{body}</p>
       </div>
     </main>
   );
 }
 
-function PasscodeGate({
-  shop,
-  onUnlock,
-}: {
-  shop: ShopAccount;
-  onUnlock: () => void;
-}) {
-  const [passcode, setPasscode] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (passcode === shop.passcode) {
-      setError(null);
-      onUnlock();
-    } else {
-      setError("Wrong passcode. Please try again.");
-      setPasscode("");
-    }
-  };
-
-  return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-900">
-      <form
-        onSubmit={handleSubmit}
-        className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-7 shadow-lg"
-      >
-        <div className="flex flex-col items-center text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-600 text-white">
-            <Lock className="h-7 w-7" />
-          </div>
-          <h1 className="mt-4 text-xl font-extrabold leading-tight">
-            {shop.shop_name}
-          </h1>
-          <p className="mt-1 text-sm text-slate-500">
-            QRsePrint · Enter the shop passcode to continue
-          </p>
-        </div>
-
-        <label
-          htmlFor="shop-passcode"
-          className="mt-6 block text-sm font-medium text-slate-700"
-        >
-          Shop Passcode
-        </label>
-        <input
-          id="shop-passcode"
-          type="password"
-          value={passcode}
-          onChange={(e) => {
-            setPasscode(e.target.value);
-            if (error) setError(null);
-          }}
-          autoComplete="current-password"
-          autoFocus
-          placeholder="Enter passcode"
-          className="mt-1.5 h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-base text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200"
-        />
-
-        {error && (
-          <p className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error}</span>
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={passcode.length === 0}
-          className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-        >
-          <Lock className="h-5 w-5" />
-          Unlock Dashboard
-        </button>
-      </form>
-    </main>
-  );
-}
-
-function ShopQueue({
-  shop,
-  onLock,
-}: {
-  shop: ShopAccount;
-  onLock: () => void;
-}) {
-  const [orders, setOrders] = useState<PrintOrder[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [live, setLive] = useState<LiveStatus>("connecting");
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [completingId, setCompletingId] = useState<string | null>(null);
-  const [toast, setToast] = useState<Toast | null>(null);
-
-  const toastTimer = useRef<number | undefined>(undefined);
-
-  const showToast = useCallback((next: Toast) => {
-    setToast(next);
-    if (toastTimer.current !== undefined) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 5000);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (toastTimer.current !== undefined) window.clearTimeout(toastTimer.current);
-    };
-  }, []);
-
-  const fetchOrders = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("print_orders")
-      .select("*")
-      .eq("shop_slug", shop.slug)
-      .in("status", ACTIVE_STATUSES)
-      .order("created_at", { ascending: true });
-
-    if (error) {
-      setLoadError(error.message);
-      setLoading(false);
-      return;
-    }
-    setLoadError(null);
-    setOrders(sortOldestFirst((data ?? []) as PrintOrder[]));
-    setLoading(false);
-  }, [shop.slug]);
-
-  useEffect(() => {
-    void fetchOrders();
-
-    const channel = supabase
-      .channel(`shop-queue-${shop.slug}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "print_orders",
-          filter: `shop_slug=eq.${shop.slug}`,
-        },
-        (payload: RealtimePostgresChangesPayload<PrintOrder>) => {
-          if (payload.eventType === "DELETE") {
-            const oldId = payload.old.id;
-            if (oldId) setOrders((prev) => prev.filter((o) => o.id !== oldId));
-            return;
-          }
-          const row = payload.new;
-          if (row.shop_slug !== shop.slug) return;
-          if (!ACTIVE_STATUSES.includes(row.status)) {
-            setOrders((prev) => prev.filter((o) => o.id !== row.id));
-            return;
-          }
-          setOrders((prev) =>
-            prev.some((o) => o.id === row.id)
-              ? prev.map((o) => (o.id === row.id ? row : o))
-              : sortOldestFirst([...prev, row])
-          );
-        }
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          setLive("live");
-          void fetchOrders();
-        } else if ((status as string) === "CONNECTING" || (status as string) === "JOINING") {
-          setLive("connecting");
-        } else {
-          setLive("offline");
-        }
-      });
-
-    return () => {
-      void supabase.removeChannel(channel);
-    };
-  }, [shop.slug, fetchOrders]);
-
-  const handlePrint = async (order: PrintOrder, file: FileRecord, index: number) => {
-    if (busyKey) return;
-    const win = window.open("", "_blank");
-    if (!win) {
-      showToast({
-        kind: "error",
-        text: "Your browser blocked the print window. Allow pop-ups for this site and try again.",
-      });
-      return;
-    }
-    try {
-      win.document.title = "Loading…";
-      win.document.body.textContent = "Loading file…";
-    } catch {
-      win.document.close();
-    }
-
-    setBusyKey(`${order.id}:${index}:print`);
-    try {
-      const pdf = isPdfFile(file);
-      const blob = await fetchBlob(
-        file.url,
-        pdf ? "application/pdf" : file.type || "image/jpeg"
-      );
-      const blobUrl = URL.createObjectURL(blob);
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000);
-
-      if (pdf) {
-        win.location.href = blobUrl;
-        showToast({
-          kind: "success",
-          text: "PDF opened. Press the print button in the viewer.",
-        });
-      } else {
-        win.document.open();
-        win.document.write(
-          `<!doctype html><html><head><meta charset="utf-8"><title>QRsePrint</title><style>@page{margin:0}html,body{margin:0;padding:0;background:#fff}body{display:flex;justify-content:center;align-items:center;height:100vh}img{max-width:100%;max-height:100vh;object-fit:contain;display:block}</style></head><body><img src="${blobUrl}" alt="" onload="window.focus();window.print()"></body></html>`
-        );
-        win.document.close();
-        showToast({ kind: "success", text: "Print dialog opened." });
-      }
-    } catch (e) {
-      try {
-        win.close();
-      } catch {
-        showToast({ kind: "error", text: "Could not close the print window." });
-      }
-      showToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : "Could not print this file.",
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleDownload = async (order: PrintOrder, file: FileRecord, index: number) => {
-    if (busyKey) return;
-    setBusyKey(`${order.id}:${index}:download`);
-    try {
-      const blob = await fetchBlob(
-        file.url,
-        isPdfFile(file) ? "application/pdf" : file.type || "application/octet-stream"
-      );
-      saveBlob(blob, file.name);
-      showToast({ kind: "success", text: `Downloaded "${file.name}".` });
-    } catch (e) {
-      showToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : "Could not download this file.",
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleComplete = async (order: PrintOrder) => {
-    if (completingId) return;
-    const ok = window.confirm(
-      `Delete all files for order ${order.order_code} and mark it completed?`
-    );
-    if (!ok) return;
-
-    setCompletingId(order.id);
-    try {
-      const paths = getFiles(order)
-        .map((f) => f.path)
-        .filter((p): p is string => typeof p === "string" && p.length > 0);
-
-      if (paths.length > 0) {
-        const { error: removeError } = await supabase.storage
-          .from(PRINT_FILES_BUCKET)
-          .remove(paths);
-        if (removeError) {
-          throw new Error(`Could not delete files: ${removeError.message}`);
-        }
-      }
-
-      const { data, error: updateError } = await supabase
-        .from("print_orders")
-        .update({ status: "completed" })
-        .eq("id", order.id)
-        .eq("shop_slug", shop.slug)
-        .select("id");
-
-      if (updateError) {
-        throw new Error(`Could not update the order: ${updateError.message}`);
-      }
-      if (!data || data.length === 0) {
-        throw new Error(
-          "The order could not be updated. Check your Supabase update policy."
-        );
-      }
-
-      setOrders((prev) => prev.filter((o) => o.id !== order.id));
-      showToast({
-        kind: "success",
-        text: `Order ${order.order_code} completed and files deleted.`,
-      });
-    } catch (e) {
-      showToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : "Something went wrong.",
-      });
-    } finally {
-      setCompletingId(null);
-    }
-  };
-
-  const liveLabel =
-    live === "live" ? "Live" : live === "connecting" ? "Connecting…" : "Offline";
-
-  return (
-    <main className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white">
-              <Printer className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="truncate text-lg font-extrabold leading-tight">
-                {shop.shop_name}
-              </h1>
-              <p className="text-xs text-slate-500">
-                {orders.length} in queue ·{" "}
-                <span
-                  className={
-                    live === "live"
-                      ? "font-semibold text-emerald-600"
-                      : live === "connecting"
-                      ? "font-semibold text-amber-600"
-                      : "font-semibold text-red-600"
-                  }
-                >
-                  {liveLabel}
-                </span>
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void fetchOrders()}
-              className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200"
-              aria-label="Refresh orders"
-            >
-              <RefreshCw className="h-4 w-4" />
-            </button>
-            <Link
-              href={`/s/${shop.slug}/qr`}
-              className="flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800"
-            >
-              <QrCode className="h-4 w-4" />
-              Counter QR
-            </Link>
-            <Link
-              href="/guide"
-              className="flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-            >
-              <BookOpen className="h-4 w-4" />
-              Manual
-            </Link>
-            <button
-              type="button"
-              onClick={onLock}
-              className="flex h-9 items-center gap-1.5 rounded-xl bg-red-50 px-3 text-xs font-semibold text-red-700 hover:bg-red-100"
-            >
-              <LogOut className="h-4 w-4" />
-              Lock
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <div className="mx-auto max-w-5xl px-4 py-5">
-        {toast && (
-          <div
-            className={`mb-4 flex items-start gap-2 rounded-2xl p-3 text-sm ${
-              toast.kind === "error"
-                ? "bg-red-50 text-red-700"
-                : "bg-emerald-50 text-emerald-700"
-            }`}
-            role="status"
-          >
-            {toast.kind === "error" ? (
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            ) : (
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            )}
-            <span>{toast.text}</span>
-          </div>
-        )}
-
-        {loadError && (
-          <div className="mb-4 flex items-start gap-2 rounded-2xl bg-red-50 p-3 text-sm text-red-700">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>Could not load orders: {loadError}</span>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="flex items-center justify-center py-24 text-slate-500">
-            <Loader2 className="h-6 w-6 animate-spin" />
-          </div>
-        ) : orders.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white px-6 py-20 text-center">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-slate-100 text-slate-400">
-              <Printer className="h-7 w-7" />
-            </div>
-            <p className="mt-4 text-lg font-bold">No orders in the queue</p>
-            <p className="mt-1 text-sm text-slate-500">
-              New customer uploads will appear here instantly.
-            </p>
-          </div>
-        ) : (
-          <div className="grid gap-4 lg:grid-cols-2">
-            {orders.map((order) => {
-              const files = getFiles(order);
-              const completing = completingId === order.id;
-              return (
-                <article
-                  key={order.id}
-                  className="rounded-2xl border border-slate-200 bg-white p-5"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">
-                        Order Code
-                      </p>
-                      <p className="text-5xl font-black leading-none tracking-widest text-emerald-600">
-                        {order.order_code}
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-base font-bold">{order.customer_name}</p>
-                      <p className="text-xs text-slate-500">
-                        {formatTime(order.created_at)}
-                      </p>
-                    </div>
-                  </div>
-
-                  <ul className="mt-4 space-y-3">
-                    {files.length === 0 && (
-                      <li className="rounded-xl bg-slate-50 p-3 text-sm text-slate-500">
-                        This order has no files.
-                      </li>
-                    )}
-                    {files.map((file, index) => {
-                      const size = formatSize(file.size);
-                      const printing = busyKey === `${order.id}:${index}:print`;
-                      const downloading = busyKey === `${order.id}:${index}:download`;
-                      return (
-                        <li
-                          key={`${file.path}-${index}`}
-                          className="rounded-xl border border-slate-200 bg-slate-50 p-3"
-                        >
-                          <div className="flex items-center gap-3">
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white ring-1 ring-slate-200">
-                              <FileText
-                                className={`h-5 w-5 ${
-                                  isPdfFile(file) ? "text-red-500" : "text-sky-600"
-                                }`}
-                              />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-semibold">
-                                {file.name}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                {isPdfFile(file) ? "PDF" : "Image"}
-                                {size ? ` · ${size}` : ""}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="mt-3 flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handlePrint(order, file, index)}
-                              disabled={busyKey !== null || completing}
-                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              {printing ? (
-                                <Loader2 className="h-4 w-4 animate-spin" />
-                              ) : (
-                                <Printer className="h-4 w-4" />
-                              )}
-                              Print Now
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDownload(order, file, index)}
-                              disabled={busyKey !== null || completing}
-                              className="inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-sm font-semibold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              {downloading ? (
-                                <Loader2 className="h-4 w-4 animate-spin" />
-                              ) : (
-                                <Download className="h-4 w-4" />
-                              )}
-                              Download
-                            </button>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleComplete(order)}
-                    disabled={completing || busyKey !== null}
-                    className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-slate-900 text-base font-bold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {completing ? (
-                      <>
-                        <Loader2 className="h-5 w-5 animate-spin" />
-                        Deleting files…
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 className="h-5 w-5" />
-                        Complete &amp; Auto-Delete
-                      </>
-                    )}
-                  </button>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </main>
-  );
-}
-
-export default function ShopDashboardPage() {
-  const params = useParams<{ shopSlug: string }>();
-  const shopSlug = params?.shopSlug ?? "";
+export default function ShopPage() {
+  const { shopSlug } = useParams<{ shopSlug: string }>();
 
   const [shop, setShop] = useState<ShopAccount | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [shopLoading, setShopLoading] = useState<boolean>(true);
+  const [authed, setAuthed] = useState<boolean>(false);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [passInput, setPassInput] = useState<string>('');
+  const [passError, setPassError] = useState<string | null>(null);
+
+  const [orders, setOrders] = useState<PrintOrder[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [unlocked, setUnlocked] = useState<boolean>(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [live, setLive] = useState<LiveState>('connecting');
+
+  const [completingId, setCompletingId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [sheetFile, setSheetFile] = useState<PrintOrderFile | null>(null);
+
+  const loadOrders = useCallback(async (slug: string, showSpinner: boolean) => {
+    if (showSpinner) setRefreshing(true);
+    const { data, error } = await supabase
+      .from('print_orders')
+      .select('*')
+      .eq('shop_slug', slug)
+      .neq('status', 'completed')
+      .order('created_at', { ascending: true });
+    if (error) {
+      setLoadError('Could not load orders. Check the internet connection and tap Refresh.');
+    } else {
+      setLoadError(null);
+      const rows = (data ?? []) as PrintOrder[];
+      setOrders(
+        rows
+          .filter((row) => row.shop_slug === slug && row.status !== 'completed')
+          .map((row) => ({ ...row, files: Array.isArray(row.files) ? row.files : [] }))
+      );
+    }
+    setOrdersLoading(false);
+    setRefreshing(false);
+  }, []);
 
   useEffect(() => {
-    if (!shopSlug) {
-      setLoading(false);
-      return;
-    }
     let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-
-    supabase
-      .from("shops")
-      .select("*")
-      .eq("slug", shopSlug)
-      .maybeSingle()
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        if (error) {
-          setLoadError(error.message);
-          setShop(null);
-          setLoading(false);
-          return;
-        }
-        const found = (data as ShopAccount | null) ?? null;
-        setShop(found);
-        if (found) {
-          let stored: string | null = null;
-          try {
-            stored = window.localStorage.getItem(authKey(found.slug));
-          } catch {
-            stored = null;
-          }
-          setUnlocked(stored !== null && stored === found.passcode);
-        }
-        setLoading(false);
-      });
-
+    setShopLoading(true);
+    setAuthChecked(false);
+    const run = async () => {
+      const { data } = await supabase.from('shops').select('*').eq('slug', shopSlug).maybeSingle();
+      if (cancelled) return;
+      setShop((data as ShopAccount | null) ?? null);
+      setShopLoading(false);
+    };
+    void run();
     return () => {
       cancelled = true;
     };
   }, [shopSlug]);
 
-  const handleUnlock = () => {
-    if (!shop) return;
-    try {
-      window.localStorage.setItem(authKey(shop.slug), shop.passcode);
-    } catch {
-      setUnlocked(true);
+  useEffect(() => {
+    if (!shop) {
+      setAuthed(false);
       return;
     }
-    setUnlocked(true);
+    try {
+      setAuthed(localStorage.getItem(`qrseprint_shop_auth_${shop.slug}`) === shop.passcode);
+    } catch {
+      setAuthed(false);
+    }
+    setAuthChecked(true);
+  }, [shop]);
+
+  useEffect(() => {
+    if (!shop || !authed || !shop.is_active) return;
+    const slug = shop.slug;
+    setOrdersLoading(true);
+    void loadOrders(slug, false);
+    const channel = supabase
+      .channel(`print_orders_${slug}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'print_orders', filter: `shop_slug=eq.${slug}` },
+        () => {
+          void loadOrders(slug, false);
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setLive('live');
+        } else if ((status as string) === 'CONNECTING') {
+          setLive('connecting');
+        } else {
+          setLive('offline');
+        }
+      });
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [shop, authed, loadOrders]);
+
+  useEffect(() => {
+    if (!sheetFile) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSheetFile(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sheetFile]);
+
+  const handleUnlock = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!shop) return;
+    if (passInput.trim() === shop.passcode) {
+      try {
+        localStorage.setItem(`qrseprint_shop_auth_${shop.slug}`, shop.passcode);
+      } catch {
+        setPassError(null);
+      }
+      setPassError(null);
+      setPassInput('');
+      setAuthed(true);
+    } else {
+      setPassError('Wrong passcode. Please try again.');
+    }
   };
 
-  const handleLock = () => {
-    if (!shop) return;
+  const handleLogout = () => {
+    if (shop) {
+      try {
+        localStorage.removeItem(`qrseprint_shop_auth_${shop.slug}`);
+      } catch {
+        setAuthed(false);
+      }
+    }
+    setOrders([]);
+    setSheetFile(null);
+    setAuthed(false);
+  };
+
+  const handleCopy = async (key: string, value: string) => {
     try {
-      window.localStorage.removeItem(authKey(shop.slug));
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === key ? null : current));
+      }, 1800);
     } catch {
-      setUnlocked(false);
+      setActionError('Could not copy. Please select the password and copy it manually.');
+    }
+  };
+
+  const handlePrint = (file: PrintOrderFile) => {
+    if (isImageFile(file) && !isPdfFile(file)) {
+      setSheetFile(file);
       return;
     }
-    setUnlocked(false);
+    window.open(file.url, '_blank', 'noopener,noreferrer');
   };
 
-  if (loading) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-50">
-        <Loader2 className="h-6 w-6 animate-spin text-slate-500" />
-      </main>
+  const handleComplete = async (order: PrintOrder) => {
+    if (!shop || completingId) return;
+    const confirmed = window.confirm(
+      `Complete order ${order.order_code}? Its files will be deleted permanently.`
     );
-  }
+    if (!confirmed) return;
+    setCompletingId(order.id);
+    setActionError(null);
 
-  if (loadError) {
+    const bwCopies = order.files
+      .filter((f) => f.colorMode !== 'COLOR')
+      .reduce((sum, f) => sum + (f.copies || 1), 0);
+    const colorCopies = order.files
+      .filter((f) => f.colorMode === 'COLOR')
+      .reduce((sum, f) => sum + (f.copies || 1), 0);
+
+    try {
+      await supabase
+        .from('print_analytics')
+        .insert({ shop_slug: shop.slug, bw_copies: bwCopies, color_copies: colorCopies });
+    } catch {
+      setCompletingId((current) => current);
+    }
+
+    try {
+      const paths = order.files.map((f) => f.path).filter((p): p is string => Boolean(p));
+      if (paths.length > 0) {
+        await supabase.storage.from(PRINT_FILES_BUCKET).remove(paths);
+      }
+      const { error } = await supabase
+        .from('print_orders')
+        .update({ status: 'completed' })
+        .eq('id', order.id);
+      if (error) throw error;
+      setOrders((prev) => prev.filter((o) => o.id !== order.id));
+    } catch {
+      setActionError(`Could not complete order ${order.order_code}. Please try again.`);
+    } finally {
+      setCompletingId(null);
+    }
+  };
+
+  if (shopLoading || (shop && !authChecked)) {
     return (
-      <StatusCard
-        title="Could Not Load Shop"
-        message={`Something went wrong: ${loadError}`}
-      />
+      <main className="flex min-h-screen items-center justify-center bg-slate-100">
+        <Loader2 className="h-8 w-8 animate-spin text-slate-500" aria-label="Loading" />
+      </main>
     );
   }
 
   if (!shop) {
     return (
-      <StatusCard
+      <CenterMessage
+        icon={<AlertTriangle className="h-7 w-7" />}
         title="Shop Not Found"
-        message="This shop link is not valid. Please check the address or contact the QRsePrint administrator."
+        body="This shop link is not valid. Check the address or scan the shop's QR code again."
       />
     );
   }
 
   if (!shop.is_active) {
     return (
-      <StatusCard
+      <CenterMessage
+        icon={<AlertTriangle className="h-7 w-7 text-amber-600" />}
         title="Subscription Paused"
-        message="Access to this shop dashboard is temporarily suspended. Contact QRsePrint Admin."
+        body={`Printing for ${shop.shop_name} is paused right now. Please contact QRSEPRINT to turn it back on.`}
       />
     );
   }
 
-  if (!unlocked) {
-    return <PasscodeGate shop={shop} onUnlock={handleUnlock} />;
+  if (!authed) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-100 px-6">
+        <form
+          onSubmit={handleUnlock}
+          className="w-full max-w-sm rounded-2xl bg-white p-8 shadow-sm ring-1 ring-slate-200"
+        >
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-indigo-600 text-white">
+            <Lock className="h-6 w-6" />
+          </div>
+          <h1 className="text-center text-xl font-semibold text-slate-900">{shop.shop_name}</h1>
+          <p className="mt-1 text-center text-sm text-slate-600">Enter your shop passcode to see print orders.</p>
+          <label htmlFor="shop-passcode" className="mt-6 block text-sm font-medium text-slate-700">
+            Passcode
+          </label>
+          <input
+            id="shop-passcode"
+            type="password"
+            autoComplete="current-password"
+            autoFocus
+            value={passInput}
+            onChange={(e) => {
+              setPassInput(e.target.value);
+              setPassError(null);
+            }}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-3 text-base text-slate-900 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-200"
+          />
+          {passError && (
+            <p role="alert" className="mt-2 flex items-center gap-1.5 text-sm text-red-600">
+              <AlertTriangle className="h-4 w-4" />
+              {passError}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={passInput.trim().length === 0}
+            className="mt-5 w-full rounded-lg bg-indigo-600 px-4 py-3 text-base font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Open print queue
+          </button>
+        </form>
+      </main>
+    );
   }
 
-  return <ShopQueue shop={shop} onLock={handleLock} />;
+  const liveLabel = live === 'live' ? 'Live' : live === 'connecting' ? 'Connecting' : 'Offline';
+  const liveDot =
+    live === 'live' ? 'bg-emerald-500' : live === 'connecting' ? 'bg-amber-500' : 'bg-red-500';
+
+  const sheetGrid = sheetFile ? LAYOUT_GRID[sheetFile.layout || '1/1'] ?? LAYOUT_GRID['1/1'] : LAYOUT_GRID['1/1'];
+  const sheetCells = Array.from({ length: sheetGrid.cols * sheetGrid.rows }, (_, i) => i);
+
+  return (
+    <>
+      <div className="min-h-screen bg-slate-100 print:hidden">
+        <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
+          <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-4 py-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white">
+                <QrCode className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-semibold text-slate-900">{shop.shop_name}</h1>
+                <p className="flex items-center gap-1.5 text-xs text-slate-600">
+                  <span className={`inline-block h-2 w-2 rounded-full ${liveDot}`} />
+                  {liveLabel}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadOrders(shop.slug, true)}
+                disabled={refreshing}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+              >
+                <LogOut className="h-4 w-4" />
+                Log out
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="mx-auto max-w-3xl px-4 py-5">
+          {actionError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+            >
+              <span className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                {actionError}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                aria-label="Dismiss message"
+                className="shrink-0 rounded p-0.5 hover:bg-red-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              {loadError}
+            </div>
+          )}
+
+          {ordersLoading ? (
+            <div className="flex justify-center py-20">
+              <Loader2 className="h-8 w-8 animate-spin text-slate-500" aria-label="Loading orders" />
+            </div>
+          ) : orders.length === 0 ? (
+            <div className="rounded-2xl bg-white px-6 py-16 text-center ring-1 ring-slate-200">
+              <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-500" />
+              <h2 className="mt-4 text-lg font-semibold text-slate-900">No orders waiting</h2>
+              <p className="mt-1 text-sm text-slate-600">New print orders show up here by themselves.</p>
+            </div>
+          ) : (
+            <>
+              <p className="mb-3 text-sm font-medium text-slate-600">
+                {orders.length} {orders.length === 1 ? 'order' : 'orders'} waiting
+              </p>
+              <ul className="space-y-5">
+                {orders.map((order) => {
+                  const completing = completingId === order.id;
+                  return (
+                    <li key={order.id} className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
+                      <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3">
+                        <div className="min-w-0">
+                          <p className="font-mono text-2xl font-bold tracking-wide text-slate-900">{order.order_code}</p>
+                          <p className="truncate text-sm text-slate-700">{order.customer_name}</p>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <p className="text-xs text-slate-600">{formatTime(order.created_at)}</p>
+                          <span
+                            className={`mt-1 inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                              order.status === 'printing'
+                                ? 'bg-sky-100 text-sky-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {order.status === 'printing' ? 'Printing' : 'Waiting'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <ul className="divide-y divide-slate-100">
+                        {order.files.map((file, index) => {
+                          const rowKey = `${order.id}-${index}`;
+                          const copied = copiedKey === rowKey;
+                          const imageOnly = isImageFile(file) && !isPdfFile(file);
+                          return (
+                            <li key={rowKey} className="px-4 py-4">
+                              <div className="flex items-start gap-3">
+                                <FileText className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" />
+                                <div className="min-w-0 flex-1">
+                                  <p className="break-words text-sm font-medium text-slate-900">{file.name}</p>
+                                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`rounded-md px-2 py-1 text-xs font-semibold ${
+                                        file.colorMode === 'COLOR'
+                                          ? 'bg-fuchsia-100 text-fuchsia-800'
+                                          : 'bg-slate-200 text-slate-800'
+                                      }`}
+                                    >
+                                      {`${file.colorMode === 'COLOR' ? 'Color' : 'B&W'} · ${file.copies || 1}x`}
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-indigo-100 px-2 py-1 text-xs font-semibold text-indigo-800">
+                                      <BookOpen className="h-3.5 w-3.5" />
+                                      {`Layout: ${file.layout || '1/1'}`}
+                                    </span>
+                                  </div>
+
+                                  {file.pdfPassword && (
+                                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                                      <span className="rounded-md bg-amber-100 px-2 py-1 font-mono text-xs font-semibold text-amber-900">
+                                        {`Password: ${file.pdfPassword}`}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleCopy(rowKey, file.pdfPassword ?? '')}
+                                        className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                                      >
+                                        {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                                        {copied ? 'Copied' : 'Copy'}
+                                      </button>
+                                      <a
+                                        href={file.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+                                      >
+                                        <ExternalLink className="h-3.5 w-3.5" />
+                                        Open PDF
+                                      </a>
+                                    </div>
+                                  )}
+
+                                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePrint(file)}
+                                      className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+                                    >
+                                      <Printer className="h-4 w-4" />
+                                      {imageOnly ? 'Print Sheet' : 'Print Now'}
+                                    </button>
+                                    <a
+                                      href={file.url}
+                                      download={file.name}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+                                    >
+                                      <Download className="h-4 w-4" />
+                                      Download
+                                    </a>
+                                  </div>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+
+                      <div className="border-t border-slate-200 bg-slate-50 px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() => void handleComplete(order)}
+                          disabled={completing}
+                          className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-base font-semibold text-white hover:bg-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {completing ? <Loader2 className="h-5 w-5 animate-spin" /> : <Trash2 className="h-5 w-5" />}
+                          {completing ? 'Completing…' : 'Complete & Auto-Delete'}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </main>
+      </div>
+
+      {sheetFile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="A4 print sheet"
+          className="fixed inset-0 z-50 flex flex-col bg-slate-900/95 print:static print:block print:bg-white"
+        >
+          <style>{`
+            @page { size: A4; margin: 0; }
+            @media print {
+              html, body { margin: 0 !important; padding: 0 !important; background: #ffffff !important; height: auto !important; overflow: visible !important; }
+              * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+              #print-sheet { width: 210mm !important; height: 297mm !important; margin: 0 !important; box-shadow: none !important; page-break-after: avoid; break-after: avoid; }
+            }
+          `}</style>
+
+          <div className="flex items-center justify-between gap-3 border-b border-slate-700 bg-slate-900 px-4 py-3 print:hidden">
+            <div className="min-w-0 text-white">
+              <p className="truncate text-sm font-semibold">{sheetFile.name}</p>
+              <p className="text-xs text-slate-300">
+                {`${sheetFile.colorMode === 'COLOR' ? 'Color' : 'B&W'} · ${sheetFile.copies || 1}x · Layout: ${sheetFile.layout || '1/1'} · Set copies to ${sheetFile.copies || 1} in the print window`}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+              >
+                <Printer className="h-4 w-4" />
+                Print
+              </button>
+              <button
+                type="button"
+                onClick={() => setSheetFile(null)}
+                aria-label="Close print sheet"
+                className="rounded-lg border border-slate-600 p-2.5 text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-auto p-4 print:overflow-visible print:p-0">
+            <div className="mx-auto w-fit">
+              <div
+                id="print-sheet"
+                className="grid h-[297mm] w-[210mm] shrink-0 bg-white shadow-2xl"
+                style={{
+                  gridTemplateColumns: `repeat(${sheetGrid.cols}, minmax(0, 1fr))`,
+                  gridTemplateRows: `repeat(${sheetGrid.rows}, minmax(0, 1fr))`,
+                }}
+              >
+                {sheetCells.map((cell) => (
+                  <div
+                    key={cell}
+                    className="flex min-h-0 min-w-0 items-center justify-center overflow-hidden border border-dashed border-slate-300 p-[4mm]"
+                  >
+                    <img src={sheetFile.url} alt={sheetFile.name} className="h-full w-full object-contain" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }
