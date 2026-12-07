@@ -28,6 +28,8 @@ export type PrintOrderFile = {
   type: string;
   layout?: PageLayoutOption;
   pdfPassword?: string;
+  colorMode?: "BW" | "COLOR";
+  copies?: number;
 };
 
 export type PrintOrderStatus =
@@ -55,4 +57,12 @@ export interface ShopAccount {
   passcode: string;
   monthly_fee: number;
   is_active: boolean;
+}
+
+export interface PrintAnalyticRow {
+  id: string;
+  created_at: string;
+  shop_slug: string;
+  bw_copies: number;
+  color_copies: number;
 }

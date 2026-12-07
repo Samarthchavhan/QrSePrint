@@ -1,124 +1,80 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
-import type { RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import {
   AlertTriangle,
-  BookOpen,
-  Check,
   CheckCircle2,
-  Copy,
-  Download,
-  ExternalLink,
   FileText,
-  Grid,
+  ImageIcon,
   Loader2,
   Lock,
-  LogOut,
-  Printer,
-  QrCode,
-  RefreshCw,
+  Minus,
+  Plus,
+  Send,
   Trash2,
-  X,
+  Upload,
 } from "lucide-react";
 import { supabase, PRINT_FILES_BUCKET } from "@/lib/supabase";
 import type {
   PageLayoutOption,
-  PrintOrder,
   PrintOrderFile,
   ShopAccount,
 } from "@/lib/supabase";
 
-type Toast = {
-  kind: "success" | "error";
-  text: string;
+type ColorMode = "BW" | "COLOR";
+
+type FileItem = {
+  id: string;
+  file: File;
+  previewUrl: string | null;
+  isImage: boolean;
+  layout: PageLayoutOption;
+  pdfPassword: string;
+  colorMode: ColorMode;
+  copies: number;
 };
 
-type LiveStatus = "connecting" | "live" | "offline";
-
-const ACTIVE_STATUSES: string[] = ["pending", "printing"];
+const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_CODE_ATTEMPTS = 8;
+const MAX_COPIES = 99;
 const LAYOUT_OPTIONS: PageLayoutOption[] = ["1/1", "1/2", "1/4", "1/6", "1/8"];
+const COPY_PRESETS: number[] = [1, 2, 5, 10];
 
-const SLOT_COUNT: Record<PageLayoutOption, number> = {
-  "1/1": 1,
-  "1/2": 2,
-  "1/4": 4,
-  "1/6": 6,
-  "1/8": 8,
-};
-
-const GRID_CLASS: Record<PageLayoutOption, string> = {
-  "1/1": "grid-cols-1",
-  "1/2": "grid-cols-1 grid-rows-2",
-  "1/4": "grid-cols-2 grid-rows-2",
-  "1/6": "grid-cols-2 grid-rows-3",
-  "1/8": "grid-cols-2 grid-rows-4",
-};
-
-function authKey(slug: string): string {
-  return `qrseprint_shop_auth_${slug}`;
+function makeId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function isPdfFile(file: PrintOrderFile): boolean {
+function resolveMime(file: File): string | null {
+  if (
+    file.type === "application/pdf" ||
+    file.type === "image/jpeg" ||
+    file.type === "image/png"
+  ) {
+    return file.type;
+  }
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".pdf")) return "application/pdf";
+  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+  if (name.endsWith(".png")) return "image/png";
+  return null;
+}
+
+function isPdf(file: File): boolean {
   return (
-    (file.type || "").toLowerCase().includes("pdf") ||
-    (file.name || "").toLowerCase().endsWith(".pdf")
+    file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")
   );
 }
 
 function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString(undefined, {
-    day: "numeric",
-    month: "short",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-function sortOldestFirst(list: PrintOrder[]): PrintOrder[] {
-  return [...list].sort(
-    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-  );
-}
-
-function getFiles(order: PrintOrder): PrintOrderFile[] {
-  return Array.isArray(order.files) ? order.files : [];
-}
-
-function resolveLayout(value: string | undefined): PageLayoutOption {
-  return LAYOUT_OPTIONS.find((option) => option === value) ?? "1/1";
-}
-
-async function fetchBlob(url: string, mime: string): Promise<Blob> {
-  const res = await fetch(url, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`Could not download the file (error ${res.status}).`);
-  }
-  const blob = await res.blob();
-  return new Blob([blob], { type: mime });
-}
-
-function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+function clampCopies(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(MAX_COPIES, Math.max(1, Math.round(value)));
 }
 
 function StatusCard({ title, message }: { title: string; message: string }) {
@@ -135,695 +91,36 @@ function StatusCard({ title, message }: { title: string; message: string }) {
   );
 }
 
-function PasscodeGate({
-  shop,
-  onUnlock,
-}: {
-  shop: ShopAccount;
-  onUnlock: () => void;
-}) {
-  const [passcode, setPasscode] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (passcode === shop.passcode) {
-      setError(null);
-      onUnlock();
-    } else {
-      setError("Wrong passcode. Please try again.");
-      setPasscode("");
-    }
-  };
-
-  return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-900">
-      <form
-        onSubmit={handleSubmit}
-        className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-7 shadow-lg"
-      >
-        <div className="flex flex-col items-center text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-600 text-white">
-            <Lock className="h-7 w-7" />
-          </div>
-          <h1 className="mt-4 text-xl font-extrabold leading-tight">
-            {shop.shop_name}
-          </h1>
-          <p className="mt-1 text-sm text-slate-500">
-            QRsePrint · Enter the shop passcode to continue
-          </p>
-        </div>
-
-        <label
-          htmlFor="shop-passcode"
-          className="mt-6 block text-sm font-medium text-slate-700"
-        >
-          Shop Passcode
-        </label>
-        <input
-          id="shop-passcode"
-          type="password"
-          value={passcode}
-          onChange={(e) => {
-            setPasscode(e.target.value);
-            if (error) setError(null);
-          }}
-          autoComplete="current-password"
-          autoFocus
-          placeholder="Enter passcode"
-          className="mt-1.5 h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-base text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200"
-        />
-
-        {error && (
-          <p className="mt-3 flex items-start gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error}</span>
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={passcode.length === 0}
-          className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-        >
-          <Lock className="h-5 w-5" />
-          Unlock Dashboard
-        </button>
-      </form>
-    </main>
-  );
-}
-
-function PrintSheetModal({
-  file,
-  layout,
-  onLayoutChange,
-  onClose,
-}: {
-  file: PrintOrderFile;
-  layout: PageLayoutOption;
-  onLayoutChange: (next: PageLayoutOption) => void;
-  onClose: () => void;
-}) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  const slots = Array.from({ length: SLOT_COUNT[layout] }, (_, i) => i);
-
-  return (
-    <div
-      className="fixed inset-0 z-[60] flex flex-col overflow-auto bg-slate-200 print:static print:block print:overflow-visible print:bg-white"
-      role="dialog"
-      aria-modal="true"
-      aria-label="A4 print sheet preview"
-    >
-      <style>{`
-        @page { size: A4 portrait; margin: 0; }
-        .print-sheet, .print-sheet * {
-          -webkit-print-color-adjust: exact;
-          print-color-adjust: exact;
-        }
-      `}</style>
-
-      <div className="print:hidden sticky top-0 z-10 border-b border-slate-300 bg-white">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="min-w-0">
-            <p className="text-sm font-bold text-slate-900">A4 Print Sheet</p>
-            <p className="truncate text-xs text-slate-500">{file.name}</p>
-          </div>
-
-          <div
-            className="flex rounded-xl bg-slate-100 p-1"
-            role="group"
-            aria-label="Copies per A4 page"
-          >
-            {LAYOUT_OPTIONS.map((option) => (
-              <button
-                key={option}
-                type="button"
-                onClick={() => onLayoutChange(option)}
-                aria-pressed={layout === option}
-                className={`rounded-lg px-3 py-1.5 text-sm font-bold transition ${
-                  layout === option
-                    ? "bg-emerald-600 text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-200"
-                }`}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white hover:bg-emerald-700"
-            >
-              <Printer className="h-4 w-4" />
-              Print A4 Sheet
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 hover:bg-slate-100"
-            >
-              <X className="h-4 w-4" />
-              Close
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div className="flex-1 p-4 print:p-0">
-        <div className="print-sheet mx-auto h-[297mm] w-[210mm] shrink-0 bg-white p-[6mm] shadow-xl print:m-0 print:h-[296mm] print:overflow-hidden print:shadow-none">
-          <div className={`grid h-full w-full ${GRID_CLASS[layout]}`}>
-            {slots.map((slot) => (
-              <img
-                key={slot}
-                src={file.url}
-                alt={file.name}
-                className="w-full h-full object-contain border border-dashed border-slate-300 p-1"
-              />
-            ))}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ShopQueue({
-  shop,
-  onLock,
-}: {
-  shop: ShopAccount;
-  onLock: () => void;
-}) {
-  const [orders, setOrders] = useState<PrintOrder[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [live, setLive] = useState<LiveStatus>("connecting");
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [completingId, setCompletingId] = useState<string | null>(null);
-  const [toast, setToast] = useState<Toast | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [printSheetFile, setPrintSheetFile] = useState<PrintOrderFile | null>(
-    null
-  );
-  const [sheetLayout, setSheetLayout] = useState<PageLayoutOption>("1/1");
-
-  const toastTimer = useRef<number | undefined>(undefined);
-  const copyTimer = useRef<number | undefined>(undefined);
-
-  const showToast = useCallback((next: Toast) => {
-    setToast(next);
-    if (toastTimer.current !== undefined) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 5000);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (toastTimer.current !== undefined) window.clearTimeout(toastTimer.current);
-      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
-    };
-  }, []);
-
-  const fetchOrders = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("print_orders")
-      .select("*")
-      .eq("shop_slug", shop.slug)
-      .in("status", ACTIVE_STATUSES)
-      .order("created_at", { ascending: true });
-
-    if (error) {
-      setLoadError(error.message);
-      setLoading(false);
-      return;
-    }
-    setLoadError(null);
-    setOrders(sortOldestFirst((data ?? []) as PrintOrder[]));
-    setLoading(false);
-  }, [shop.slug]);
-
-  useEffect(() => {
-    void fetchOrders();
-
-    const channel = supabase
-      .channel(`shop-queue-${shop.slug}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "print_orders",
-          filter: `shop_slug=eq.${shop.slug}`,
-        },
-        (payload: RealtimePostgresChangesPayload<PrintOrder>) => {
-          if (payload.eventType === "DELETE") {
-            const oldId = payload.old.id;
-            if (oldId) setOrders((prev) => prev.filter((o) => o.id !== oldId));
-            return;
-          }
-          const row = payload.new;
-          if (row.shop_slug !== shop.slug) return;
-          if (!ACTIVE_STATUSES.includes(row.status)) {
-            setOrders((prev) => prev.filter((o) => o.id !== row.id));
-            return;
-          }
-          setOrders((prev) =>
-            prev.some((o) => o.id === row.id)
-              ? prev.map((o) => (o.id === row.id ? row : o))
-              : sortOldestFirst([...prev, row])
-          );
-        }
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          setLive("live");
-          void fetchOrders();
-        } else if (
-          (status as string) === "CONNECTING" ||
-          (status as string) === "JOINING"
-        ) {
-          setLive("connecting");
-        } else {
-          setLive("offline");
-        }
-      });
-
-    return () => {
-      void supabase.removeChannel(channel);
-    };
-  }, [shop.slug, fetchOrders]);
-
-  const handlePrintSheet = (file: PrintOrderFile) => {
-    if (isPdfFile(file)) {
-      const opened = window.open(file.url, "_blank", "noopener,noreferrer");
-      if (!opened) {
-        showToast({
-          kind: "error",
-          text: "Your browser blocked the new tab. Allow pop-ups for this site and try again.",
-        });
-      }
-      return;
-    }
-    setSheetLayout(resolveLayout(file.layout));
-    setPrintSheetFile(file);
-  };
-
-  const handleCopyPassword = async (key: string, password: string) => {
-    try {
-      await navigator.clipboard.writeText(password);
-      setCopiedKey(key);
-      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      showToast({ kind: "error", text: "Could not copy the password." });
-    }
-  };
-
-  const handleDownload = async (
-    order: PrintOrder,
-    file: PrintOrderFile,
-    index: number
-  ) => {
-    if (busyKey) return;
-    setBusyKey(`${order.id}:${index}:download`);
-    try {
-      const blob = await fetchBlob(
-        file.url,
-        isPdfFile(file) ? "application/pdf" : file.type || "application/octet-stream"
-      );
-      saveBlob(blob, file.name);
-      showToast({ kind: "success", text: `Downloaded "${file.name}".` });
-    } catch (e) {
-      showToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : "Could not download this file.",
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleComplete = async (order: PrintOrder) => {
-    if (completingId) return;
-    const ok = window.confirm(
-      `Delete all files for order ${order.order_code} and mark it completed?`
-    );
-    if (!ok) return;
-
-    setCompletingId(order.id);
-    try {
-      const paths = getFiles(order)
-        .map((f) => f.path)
-        .filter((p): p is string => typeof p === "string" && p.length > 0);
-
-      if (paths.length > 0) {
-        const { error: removeError } = await supabase.storage
-          .from(PRINT_FILES_BUCKET)
-          .remove(paths);
-        if (removeError) {
-          throw new Error(`Could not delete files: ${removeError.message}`);
-        }
-      }
-
-      const { data, error: updateError } = await supabase
-        .from("print_orders")
-        .update({ status: "completed" })
-        .eq("id", order.id)
-        .eq("shop_slug", shop.slug)
-        .select("id");
-
-      if (updateError) {
-        throw new Error(`Could not update the order: ${updateError.message}`);
-      }
-      if (!data || data.length === 0) {
-        throw new Error(
-          "The order could not be updated. Check your Supabase update policy."
-        );
-      }
-
-      setOrders((prev) => prev.filter((o) => o.id !== order.id));
-      setPrintSheetFile((current) =>
-        current && getFiles(order).some((f) => f.path === current.path)
-          ? null
-          : current
-      );
-      showToast({
-        kind: "success",
-        text: `Order ${order.order_code} completed and files deleted.`,
-      });
-    } catch (e) {
-      showToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : "Something went wrong.",
-      });
-    } finally {
-      setCompletingId(null);
-    }
-  };
-
-  const liveLabel =
-    live === "live" ? "Live" : live === "connecting" ? "Connecting…" : "Offline";
-
-  return (
-    <>
-      <main className="min-h-screen bg-slate-50 text-slate-900 print:hidden">
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white">
-                <Printer className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="truncate text-lg font-extrabold leading-tight">
-                  {shop.shop_name}
-                </h1>
-                <p className="text-xs text-slate-500">
-                  {orders.length} in queue ·{" "}
-                  <span
-                    className={
-                      live === "live"
-                        ? "font-semibold text-emerald-600"
-                        : live === "connecting"
-                        ? "font-semibold text-amber-600"
-                        : "font-semibold text-red-600"
-                    }
-                  >
-                    {liveLabel}
-                  </span>
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void fetchOrders()}
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200"
-                aria-label="Refresh orders"
-              >
-                <RefreshCw className="h-4 w-4" />
-              </button>
-              <Link
-                href={`/s/${shop.slug}/qr`}
-                className="flex h-9 items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800"
-              >
-                <QrCode className="h-4 w-4" />
-                Counter QR
-              </Link>
-              <Link
-                href="/guide"
-                className="flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-              >
-                <BookOpen className="h-4 w-4" />
-                Manual
-              </Link>
-              <button
-                type="button"
-                onClick={onLock}
-                className="flex h-9 items-center gap-1.5 rounded-xl bg-red-50 px-3 text-xs font-semibold text-red-700 hover:bg-red-100"
-              >
-                <LogOut className="h-4 w-4" />
-                Lock
-              </button>
-            </div>
-          </div>
-        </header>
-
-        <div className="mx-auto max-w-5xl px-4 py-5">
-          {toast && (
-            <div
-              className={`mb-4 flex items-start gap-2 rounded-2xl p-3 text-sm ${
-                toast.kind === "error"
-                  ? "bg-red-50 text-red-700"
-                  : "bg-emerald-50 text-emerald-700"
-              }`}
-              role="status"
-            >
-              {toast.kind === "error" ? (
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              ) : (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              )}
-              <span>{toast.text}</span>
-            </div>
-          )}
-
-          {loadError && (
-            <div className="mb-4 flex items-start gap-2 rounded-2xl bg-red-50 p-3 text-sm text-red-700">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>Could not load orders: {loadError}</span>
-            </div>
-          )}
-
-          {loading ? (
-            <div className="flex items-center justify-center py-24 text-slate-500">
-              <Loader2 className="h-6 w-6 animate-spin" />
-            </div>
-          ) : orders.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 bg-white px-6 py-20 text-center">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-slate-100 text-slate-400">
-                <Printer className="h-7 w-7" />
-              </div>
-              <p className="mt-4 text-lg font-bold">No orders in the queue</p>
-              <p className="mt-1 text-sm text-slate-500">
-                New customer uploads will appear here instantly.
-              </p>
-            </div>
-          ) : (
-            <div className="grid gap-4 lg:grid-cols-2">
-              {orders.map((order) => {
-                const files = getFiles(order);
-                const completing = completingId === order.id;
-                return (
-                  <article
-                    key={order.id}
-                    className="rounded-2xl border border-slate-200 bg-white p-5"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">
-                          Order Code
-                        </p>
-                        <p className="text-5xl font-black leading-none tracking-widest text-emerald-600">
-                          {order.order_code}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <p className="text-base font-bold">{order.customer_name}</p>
-                        <p className="text-xs text-slate-500">
-                          {formatTime(order.created_at)}
-                        </p>
-                      </div>
-                    </div>
-
-                    <ul className="mt-4 space-y-3">
-                      {files.length === 0 && (
-                        <li className="rounded-xl bg-slate-50 p-3 text-sm text-slate-500">
-                          This order has no files.
-                        </li>
-                      )}
-                      {files.map((file, index) => {
-                        const size = formatSize(file.size);
-                        const pdf = isPdfFile(file);
-                        const downloading =
-                          busyKey === `${order.id}:${index}:download`;
-                        const copyKey = `${order.id}:${index}:pw`;
-                        const copied = copiedKey === copyKey;
-                        return (
-                          <li
-                            key={`${file.path}-${index}`}
-                            className="rounded-xl border border-slate-200 bg-slate-50 p-3"
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white ring-1 ring-slate-200">
-                                <FileText
-                                  className={`h-5 w-5 ${
-                                    pdf ? "text-red-500" : "text-sky-600"
-                                  }`}
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-sm font-semibold">
-                                  {file.name}
-                                </p>
-                                <p className="text-xs text-slate-500">
-                                  {pdf ? "PDF" : "Image"}
-                                  {size ? ` · ${size}` : ""}
-                                </p>
-                              </div>
-                            </div>
-
-                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                              <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-1 text-xs font-bold text-sky-700">
-                                <Grid className="h-3 w-3" />
-                                {`Layout: ${file.layout || "1/1"}`}
-                              </span>
-                              {file.pdfPassword && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-800">
-                                  <Lock className="h-3 w-3" />
-                                  {`Password: ${file.pdfPassword}`}
-                                </span>
-                              )}
-                            </div>
-
-                            {file.pdfPassword && (
-                              <div className="mt-2 flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleCopyPassword(
-                                      copyKey,
-                                      file.pdfPassword ?? ""
-                                    )
-                                  }
-                                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-amber-50 px-3 text-xs font-bold text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100"
-                                >
-                                  {copied ? (
-                                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                                  ) : (
-                                    <Copy className="h-3.5 w-3.5" />
-                                  )}
-                                  {copied ? "Copied" : "Copy Password"}
-                                </button>
-                                <a
-                                  href={file.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-bold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100"
-                                >
-                                  <ExternalLink className="h-3.5 w-3.5" />
-                                  Open PDF Viewer
-                                </a>
-                              </div>
-                            )}
-
-                            <div className="mt-3 flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handlePrintSheet(file)}
-                                disabled={completing}
-                                className="inline-flex h-10 items-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                <Printer className="h-4 w-4" />
-                                Print Sheet / Print Now
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleDownload(order, file, index)
-                                }
-                                disabled={busyKey !== null || completing}
-                                className="inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-sm font-semibold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-                              >
-                                {downloading ? (
-                                  <Loader2 className="h-4 w-4 animate-spin" />
-                                ) : (
-                                  <Download className="h-4 w-4" />
-                                )}
-                                Download
-                              </button>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleComplete(order)}
-                      disabled={completing || busyKey !== null}
-                      className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-slate-900 text-base font-bold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {completing ? (
-                        <>
-                          <Loader2 className="h-5 w-5 animate-spin" />
-                          Deleting files…
-                        </>
-                      ) : (
-                        <>
-                          <Trash2 className="h-5 w-5" />
-                          Complete &amp; Auto-Delete
-                        </>
-                      )}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </main>
-
-      {printSheetFile && (
-        <PrintSheetModal
-          file={printSheetFile}
-          layout={sheetLayout}
-          onLayoutChange={setSheetLayout}
-          onClose={() => setPrintSheetFile(null)}
-        />
-      )}
-    </>
-  );
-}
-
-export default function ShopDashboardPage() {
+export default function ShopUploadPage() {
   const params = useParams<{ shopSlug: string }>();
   const shopSlug = params?.shopSlug ?? "";
 
   const [shop, setShop] = useState<ShopAccount | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [unlocked, setUnlocked] = useState<boolean>(false);
+
+  const [items, setItems] = useState<FileItem[]>([]);
+  const [customerName, setCustomerName] = useState<string>("");
+  const [errors, setErrors] = useState<string[]>([]);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [progress, setProgress] = useState<string>("");
+  const [orderCode, setOrderCode] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const itemsRef = useRef<FileItem[]>([]);
+
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  useEffect(() => {
+    return () => {
+      itemsRef.current.forEach((it) => {
+        if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+      });
+    };
+  }, []);
 
   useEffect(() => {
     if (!shopSlug) {
@@ -844,19 +141,8 @@ export default function ShopDashboardPage() {
         if (error) {
           setLoadError(error.message);
           setShop(null);
-          setLoading(false);
-          return;
-        }
-        const found = (data as ShopAccount | null) ?? null;
-        setShop(found);
-        if (found) {
-          let stored: string | null = null;
-          try {
-            stored = window.localStorage.getItem(authKey(found.slug));
-          } catch {
-            stored = null;
-          }
-          setUnlocked(stored !== null && stored === found.passcode);
+        } else {
+          setShop((data as ShopAccount | null) ?? null);
         }
         setLoading(false);
       });
@@ -866,26 +152,186 @@ export default function ShopDashboardPage() {
     };
   }, [shopSlug]);
 
-  const handleUnlock = () => {
-    if (!shop) return;
-    try {
-      window.localStorage.setItem(authKey(shop.slug), shop.passcode);
-    } catch {
-      setUnlocked(true);
-      return;
+  const handleFilesSelected = (list: FileList | null) => {
+    if (!list || list.length === 0) return;
+    const newErrors: string[] = [];
+    const accepted: FileItem[] = [];
+
+    Array.from(list).forEach((file) => {
+      const mime = resolveMime(file);
+      if (!mime) {
+        newErrors.push(`"${file.name}" is not a PDF, JPG, or PNG file.`);
+        return;
+      }
+      if (file.size === 0) {
+        newErrors.push(`"${file.name}" is empty.`);
+        return;
+      }
+      if (file.size > MAX_FILE_SIZE) {
+        newErrors.push(
+          `"${file.name}" is ${formatSize(file.size)}. Maximum is 25 MB per file.`
+        );
+        return;
+      }
+      const isImage = mime !== "application/pdf";
+      accepted.push({
+        id: makeId(),
+        file,
+        previewUrl: isImage ? URL.createObjectURL(file) : null,
+        isImage,
+        layout: "1/1",
+        pdfPassword: "",
+        colorMode: "BW",
+        copies: 1,
+      });
+    });
+
+    setErrors(newErrors);
+    setSubmitError(null);
+    if (accepted.length > 0) {
+      setItems((prev) => [...prev, ...accepted]);
     }
-    setUnlocked(true);
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const handleLock = () => {
-    if (!shop) return;
-    try {
-      window.localStorage.removeItem(authKey(shop.slug));
-    } catch {
-      setUnlocked(false);
+  const updateItem = (id: string, patch: Partial<FileItem>) => {
+    setItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, ...patch } : it))
+    );
+  };
+
+  const removeItem = (id: string) => {
+    setItems((prev) => {
+      const target = prev.find((it) => it.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((it) => it.id !== id);
+    });
+  };
+
+  const resetAll = () => {
+    items.forEach((it) => {
+      if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+    });
+    setItems([]);
+    setCustomerName("");
+    setErrors([]);
+    setSubmitError(null);
+    setOrderCode(null);
+  };
+
+  const handleSubmit = async () => {
+    if (!shop || submitting) return;
+    if (items.length === 0) {
+      setSubmitError("Please select at least 1 file to send.");
       return;
     }
-    setUnlocked(false);
+
+    setSubmitting(true);
+    setSubmitError(null);
+    setErrors([]);
+
+    const uploadedPaths: string[] = [];
+
+    try {
+      const records: PrintOrderFile[] = [];
+
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const file = item.file;
+        setProgress(`Uploading file ${i + 1} of ${items.length}…`);
+
+        const path = `${shop.slug}/${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 7)}-${file.name.replace(/[^a-zA-Z0-9.]/g, "")}`;
+        const mime = resolveMime(file) ?? "application/octet-stream";
+
+        const { error: uploadError } = await supabase.storage
+          .from(PRINT_FILES_BUCKET)
+          .upload(path, file, {
+            contentType: mime,
+            cacheControl: "3600",
+            upsert: false,
+          });
+
+        if (uploadError) {
+          throw new Error(
+            `Could not upload "${file.name}": ${uploadError.message}`
+          );
+        }
+        uploadedPaths.push(path);
+
+        const { data: urlData } = supabase.storage
+          .from(PRINT_FILES_BUCKET)
+          .getPublicUrl(path);
+
+        records.push({
+          name: file.name,
+          path,
+          url: urlData.publicUrl,
+          size: file.size,
+          type: mime,
+          layout: item.layout,
+          colorMode: item.colorMode,
+          copies: item.copies,
+          ...(item.pdfPassword.trim()
+            ? { pdfPassword: item.pdfPassword.trim() }
+            : {}),
+        });
+      }
+
+      setProgress("Sending to counter…");
+
+      let finalCode: string | null = null;
+
+      for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+        const candidate = Math.floor(1000 + Math.random() * 9000).toString();
+        const { error: insertError } = await supabase
+          .from("print_orders")
+          .insert({
+            order_code: candidate,
+            customer_name: customerName.trim() || "Walk-in Customer",
+            files: records,
+            status: "pending",
+            shop_slug: shop.slug,
+          });
+
+        if (!insertError) {
+          finalCode = candidate;
+          break;
+        }
+        if (insertError.code !== "23505") {
+          throw new Error(`Could not save your order: ${insertError.message}`);
+        }
+      }
+
+      if (!finalCode) {
+        throw new Error(
+          "Could not generate a unique order code. Please try again."
+        );
+      }
+
+      setOrderCode(finalCode);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (e) {
+      if (uploadedPaths.length > 0) {
+        try {
+          await supabase.storage.from(PRINT_FILES_BUCKET).remove(uploadedPaths);
+        } catch {
+          setSubmitError(
+            "Something went wrong and some files could not be cleaned up."
+          );
+        }
+      }
+      setSubmitError((prev) =>
+        prev ??
+        (e instanceof Error
+          ? e.message
+          : "Something went wrong. Please try again.")
+      );
+    } finally {
+      setSubmitting(false);
+      setProgress("");
+    }
   };
 
   if (loading) {
@@ -909,7 +355,7 @@ export default function ShopDashboardPage() {
     return (
       <StatusCard
         title="Shop Not Found"
-        message="This shop link is not valid. Please check the address or contact the QRsePrint administrator."
+        message="This shop link is not valid. Please check the address or scan the QR code at the counter again."
       />
     );
   }
@@ -917,15 +363,359 @@ export default function ShopDashboardPage() {
   if (!shop.is_active) {
     return (
       <StatusCard
-        title="Subscription Paused"
-        message="Access to this shop dashboard is temporarily suspended. Contact QRsePrint Admin."
+        title="Service Temporarily Paused"
+        message="Please contact the shop owner or QRsePrint administrator."
       />
     );
   }
 
-  if (!unlocked) {
-    return <PasscodeGate shop={shop} onUnlock={handleUnlock} />;
-  }
+  const totalSize = items.reduce((sum, it) => sum + it.file.size, 0);
 
-  return <ShopQueue shop={shop} onLock={handleLock} />;
+  return (
+    <main className="mx-auto min-h-screen w-full max-w-md bg-slate-50 pb-32 text-slate-900 sm:max-w-xl">
+      <header className="bg-white px-5 pb-5 pt-8 shadow-sm">
+        <h1 className="break-words text-2xl font-extrabold leading-tight tracking-tight">
+          {shop.shop_name}
+        </h1>
+        <p className="mt-1 text-sm text-slate-500">
+          QRsePrint · Upload files to print at the counter
+        </p>
+      </header>
+
+      {orderCode ? (
+        <section className="px-4 pt-6">
+          <div className="rounded-3xl bg-white p-6 text-center shadow-lg ring-1 ring-emerald-100">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
+              <CheckCircle2 className="h-8 w-8" />
+            </div>
+            <h2 className="mt-4 text-xl font-bold">Sent to {shop.shop_name}!</h2>
+
+            <div className="mt-6 rounded-2xl bg-emerald-600 px-4 py-6">
+              <p className="text-xs font-semibold uppercase tracking-widest text-emerald-100">
+                Your 4-Digit Order Code
+              </p>
+              <p className="mt-2 text-7xl font-black tracking-[0.2em] text-white">
+                {orderCode}
+              </p>
+            </div>
+
+            <p className="mt-5 text-base font-bold text-slate-900">
+              Tell this code at the counter
+            </p>
+            <p className="mt-0.5 text-base font-bold text-emerald-700">
+              काउंटरवर हा कोड सांगा
+            </p>
+
+            <button
+              type="button"
+              onClick={resetAll}
+              className="mt-6 w-full rounded-2xl border border-slate-200 bg-white py-3.5 text-base font-semibold text-slate-800 active:bg-slate-50"
+            >
+              Send More Files
+            </button>
+          </div>
+        </section>
+      ) : (
+        <>
+          <section className="px-4 pt-5">
+            <input
+              ref={fileInputRef}
+              id="file-picker"
+              type="file"
+              multiple
+              accept="image/*,application/pdf"
+              onChange={(e) => handleFilesSelected(e.target.files)}
+              className="hidden"
+            />
+            <label
+              htmlFor="file-picker"
+              className="flex cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed border-emerald-300 bg-white px-4 py-8 text-center active:bg-emerald-50"
+            >
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
+                <Upload className="h-6 w-6" />
+              </div>
+              <p className="mt-3 text-base font-semibold">Tap to choose files</p>
+              <p className="mt-1 text-xs text-slate-500">
+                PDF, JPG or PNG · up to 25 MB each
+              </p>
+            </label>
+
+            {errors.length > 0 && (
+              <div className="mt-3 space-y-1 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+                {errors.map((err, idx) => (
+                  <p key={idx} className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{err}</span>
+                  </p>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {items.length > 0 && (
+            <section className="mt-5 space-y-3 px-4">
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-sm font-bold uppercase tracking-wide text-slate-500">
+                  Your files ({items.length})
+                </h2>
+                <span className="text-xs text-slate-400">
+                  {formatSize(totalSize)} total
+                </span>
+              </div>
+
+              {items.map((item) => (
+                <article
+                  key={item.id}
+                  className="rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-100"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-100">
+                      {item.isImage && item.previewUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={item.previewUrl}
+                          alt={item.file.name}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <FileText className="h-6 w-6 text-red-500" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">
+                        {item.file.name}
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                        {item.isImage ? (
+                          <ImageIcon className="h-3.5 w-3.5" />
+                        ) : (
+                          <FileText className="h-3.5 w-3.5" />
+                        )}
+                        {item.isImage ? "Image" : "PDF"} ·{" "}
+                        {formatSize(item.file.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeItem(item.id)}
+                      disabled={submitting}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-slate-400 active:bg-red-50 active:text-red-500 disabled:opacity-50"
+                      aria-label={`Remove ${item.file.name}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-3 space-y-3 border-t border-slate-100 pt-3">
+                    <div>
+                      <p className="mb-1.5 text-xs font-semibold text-slate-700">
+                        Print Mode
+                      </p>
+                      <div
+                        className="grid grid-cols-2 rounded-xl bg-slate-100 p-1"
+                        role="group"
+                        aria-label={`Print mode for ${item.file.name}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => updateItem(item.id, { colorMode: "BW" })}
+                          disabled={submitting}
+                          aria-pressed={item.colorMode === "BW"}
+                          className={`rounded-lg px-2 py-2 text-xs font-bold transition disabled:opacity-60 ${
+                            item.colorMode === "BW"
+                              ? "bg-slate-900 text-white shadow-sm"
+                              : "text-slate-600 active:bg-slate-200"
+                          }`}
+                        >
+                          B&amp;W / ब्लॅक अँड व्हाइट
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateItem(item.id, { colorMode: "COLOR" })
+                          }
+                          disabled={submitting}
+                          aria-pressed={item.colorMode === "COLOR"}
+                          className={`rounded-lg px-2 py-2 text-xs font-bold transition disabled:opacity-60 ${
+                            item.colorMode === "COLOR"
+                              ? "bg-fuchsia-600 text-white shadow-sm"
+                              : "text-slate-600 active:bg-slate-200"
+                          }`}
+                        >
+                          Color / कलर
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="mb-1.5 text-xs font-semibold text-slate-700">
+                        Copies
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center rounded-xl bg-slate-100 p-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateItem(item.id, {
+                                copies: clampCopies(item.copies - 1),
+                              })
+                            }
+                            disabled={submitting || item.copies <= 1}
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 active:bg-slate-200 disabled:opacity-40"
+                            aria-label="Decrease copies"
+                          >
+                            <Minus className="h-4 w-4" />
+                          </button>
+                          <span
+                            className="w-10 text-center text-base font-black text-slate-900"
+                            aria-live="polite"
+                          >
+                            {item.copies}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateItem(item.id, {
+                                copies: clampCopies(item.copies + 1),
+                              })
+                            }
+                            disabled={submitting || item.copies >= MAX_COPIES}
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-700 active:bg-slate-200 disabled:opacity-40"
+                            aria-label="Increase copies"
+                          >
+                            <Plus className="h-4 w-4" />
+                          </button>
+                        </div>
+
+                        <div
+                          className="flex gap-1.5"
+                          role="group"
+                          aria-label="Quick copies"
+                        >
+                          {COPY_PRESETS.map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                updateItem(item.id, { copies: preset })
+                              }
+                              disabled={submitting}
+                              aria-pressed={item.copies === preset}
+                              className={`h-9 min-w-[2.5rem] rounded-full px-3 text-sm font-bold transition disabled:opacity-60 ${
+                                item.copies === preset
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-slate-100 text-slate-700 active:bg-slate-200"
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="mb-1.5 text-xs font-semibold text-slate-700">
+                        Page Layout
+                      </p>
+                      <div
+                        className="flex rounded-xl bg-slate-100 p-1"
+                        role="group"
+                        aria-label={`Page layout for ${item.file.name}`}
+                      >
+                        {LAYOUT_OPTIONS.map((option) => (
+                          <button
+                            key={option}
+                            type="button"
+                            onClick={() =>
+                              updateItem(item.id, { layout: option })
+                            }
+                            disabled={submitting}
+                            aria-pressed={item.layout === option}
+                            className={`flex-1 rounded-lg px-1 py-2 text-sm font-bold transition disabled:opacity-60 ${
+                              item.layout === option
+                                ? "bg-emerald-600 text-white shadow-sm"
+                                : "text-slate-600 active:bg-slate-200"
+                            }`}
+                          >
+                            {option}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-slate-500">
+                        1/1 Full · 1/4 Four-on-1 · 1/8 Eight-on-1
+                      </p>
+                    </div>
+
+                    {isPdf(item.file) && (
+                      <div className="relative">
+                        <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          value={item.pdfPassword}
+                          onChange={(e) =>
+                            updateItem(item.id, { pdfPassword: e.target.value })
+                          }
+                          disabled={submitting}
+                          maxLength={60}
+                          autoComplete="off"
+                          placeholder="PDF Password (if locked, e.g. Aadhaar)"
+                          aria-label={`PDF password for ${item.file.name}`}
+                          className="h-10 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 disabled:opacity-60"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </section>
+          )}
+
+          <section className="mt-5 px-4">
+            <input
+              type="text"
+              value={customerName}
+              onChange={(e) => setCustomerName(e.target.value)}
+              maxLength={60}
+              placeholder="Your Name (optional)"
+              autoComplete="name"
+              aria-label="Your name (optional)"
+              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3.5 text-base text-slate-900 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200"
+            />
+          </section>
+
+          {submitError && (
+            <div className="mx-4 mt-4 flex items-start gap-2 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{submitError}</span>
+            </div>
+          )}
+
+          <div className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-3 backdrop-blur">
+            <div className="mx-auto max-w-md sm:max-w-xl">
+              <button
+                type="button"
+                onClick={() => void handleSubmit()}
+                disabled={submitting}
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-4 text-base font-bold text-white shadow-lg shadow-emerald-600/20 transition active:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                    {progress || "Sending…"}
+                  </>
+                ) : (
+                  <>
+                    <Send className="h-5 w-5" />
+                    Send to Counter
+                    {items.length > 0 ? ` (${items.length})` : ""}
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </main>
+  );
 }
