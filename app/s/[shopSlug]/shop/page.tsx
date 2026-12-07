@@ -268,7 +268,7 @@ function ShopQueue({
         if (status === "SUBSCRIBED") {
           setLive("live");
           void fetchOrders();
-        } else if (status === "CONNECTING" || (status as string) === "JOINING") {
+        } else if ((status as string) === "CONNECTING" || (status as string) === "JOINING") {
           setLive("connecting");
         } else {
           setLive("offline");
