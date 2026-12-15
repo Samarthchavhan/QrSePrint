@@ -14,6 +14,7 @@ import {
   Loader2,
   BarChart3,
   Printer,
+  CalendarDays,
 } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import type { ShopAccount, PrintAnalyticRow } from '@/lib/supabase'
@@ -22,10 +23,19 @@ const MASTER_PASSCODE = 'Master@1234'
 const AUTH_KEY = 'qrseprint_superadmin_auth'
 const BW_RATE = 5
 const COLOR_RATE = 15
+const DAY_MS = 24 * 60 * 60 * 1000
+const TRIAL_PRESETS: number[] = [7, 14, 30]
 
 interface ShopUsage {
   bw: number
   color: number
+}
+
+interface ShopValidity {
+  label: string
+  tone: string
+  dateText: string
+  expired: boolean
 }
 
 const toSlug = (value: string): string =>
@@ -36,6 +46,43 @@ const toSlug = (value: string): string =>
     .replace(/^-+|-+$/g, '')
 
 const formatNumber = (value: number): string => value.toLocaleString('en-IN')
+
+const formatDate = (iso: string): string =>
+  new Date(iso).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  })
+
+const getValidity = (shop: ShopAccount): ShopValidity => {
+  if (!shop.valid_until) {
+    return {
+      label: 'No expiry set',
+      tone: 'bg-slate-500/15 text-slate-300',
+      dateText: 'Not set',
+      expired: false,
+    }
+  }
+  const validTime = new Date(shop.valid_until).getTime()
+  const now = Date.now()
+  if (validTime <= now) {
+    return {
+      label: 'Expired',
+      tone: 'bg-red-500/15 text-red-400',
+      dateText: formatDate(shop.valid_until),
+      expired: true,
+    }
+  }
+  const daysLeft = Math.ceil((validTime - now) / DAY_MS)
+  const unit = daysLeft === 1 ? 'day' : 'days'
+  const inTrial = typeof shop.trial_days === 'number' && daysLeft <= shop.trial_days
+  return {
+    label: inTrial ? `Trial: ${daysLeft} ${unit} left` : `Active: ${daysLeft} ${unit} left`,
+    tone: shop.is_active ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-slate-300',
+    dateText: formatDate(shop.valid_until),
+    expired: false,
+  }
+}
 
 export default function SuperAdminPage() {
   const [authChecked, setAuthChecked] = useState<boolean>(false)
@@ -52,11 +99,13 @@ export default function SuperAdminPage() {
   const [ownerName, setOwnerName] = useState<string>('')
   const [passcode, setPasscode] = useState<string>('Shop@1234')
   const [monthlyFee, setMonthlyFee] = useState<string>('500')
+  const [trialDays, setTrialDays] = useState<string>('7')
   const [creating, setCreating] = useState<boolean>(false)
   const [formError, setFormError] = useState<string>('')
   const [formSuccess, setFormSuccess] = useState<string>('')
 
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [extendingKey, setExtendingKey] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
   useEffect(() => {
@@ -147,6 +196,7 @@ export default function SuperAdminPage() {
     const name = shopName.trim()
     const slug = toSlug(name)
     const fee = Number(monthlyFee)
+    const days = Math.floor(Number(trialDays))
 
     if (!name || !slug) {
       setFormError('Enter a shop name')
@@ -160,10 +210,16 @@ export default function SuperAdminPage() {
       setFormError('Enter a valid monthly fee')
       return
     }
+    if (!Number.isFinite(days) || days < 0) {
+      setFormError('Enter valid free trial days')
+      return
+    }
     if (shops.some((shop) => shop.slug === slug)) {
       setFormError(`The slug @${slug} is already in use`)
       return
     }
+
+    const validUntil = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
 
     setCreating(true)
     const { error } = await supabase.from('shops').insert({
@@ -173,6 +229,8 @@ export default function SuperAdminPage() {
       passcode: passcode.trim(),
       monthly_fee: fee,
       is_active: true,
+      trial_days: days,
+      valid_until: validUntil,
     })
     setCreating(false)
 
@@ -181,11 +239,12 @@ export default function SuperAdminPage() {
       return
     }
 
-    setFormSuccess(`${name} is live at /s/${slug}/shop`)
+    setFormSuccess(`${name} is live at /s/${slug}/shop with a ${days}-day trial`)
     setShopName('')
     setOwnerName('')
     setPasscode('Shop@1234')
     setMonthlyFee('500')
+    setTrialDays('7')
     await loadData()
   }
 
@@ -203,6 +262,28 @@ export default function SuperAdminPage() {
     setShops((previous) =>
       previous.map((item) =>
         item.id === shop.id ? { ...item, is_active: !shop.is_active } : item
+      )
+    )
+  }
+
+  const handleExtend = async (shop: ShopAccount, days: number) => {
+    const key = `${shop.id}-${days}`
+    setExtendingKey(key)
+    const currentValid = shop.valid_until ? new Date(shop.valid_until).getTime() : 0
+    const base = Math.max(Date.now(), currentValid)
+    const nextValidUntil = new Date(base + days * DAY_MS).toISOString()
+    const { error } = await supabase
+      .from('shops')
+      .update({ valid_until: nextValidUntil })
+      .eq('id', shop.id)
+    setExtendingKey(null)
+    if (error) {
+      setLoadError(error.message)
+      return
+    }
+    setShops((previous) =>
+      previous.map((item) =>
+        item.id === shop.id ? { ...item, valid_until: nextValidUntil } : item
       )
     )
   }
@@ -238,7 +319,7 @@ export default function SuperAdminPage() {
             <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-400">
               <Shield className="h-7 w-7" />
             </div>
-            <h1 className="text-xl font-semibold text-white">QRsePrint Founder Console</h1>
+            <h1 className="text-xl font-semibold text-white">Scan2Print Founder Console</h1>
             <p className="mt-1 text-sm text-slate-400">Enter the master passcode to continue</p>
           </div>
           <div className="relative">
@@ -304,7 +385,7 @@ export default function SuperAdminPage() {
               <Shield className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-semibold text-white">QRsePrint Founder Console</h1>
+              <h1 className="text-base font-semibold text-white">Scan2Print Founder Console</h1>
               <p className="text-xs text-slate-400">Shops, subscriptions and network usage</p>
             </div>
           </div>
@@ -410,6 +491,36 @@ export default function SuperAdminPage() {
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30"
               />
             </div>
+            <div className="md:col-span-2 lg:col-span-5">
+              <label htmlFor="trial_days" className="mb-1.5 block text-sm font-medium text-slate-300">
+                Free trial days
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                {TRIAL_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setTrialDays(String(preset))}
+                    className={`rounded-lg border px-3 py-2 text-sm font-medium transition focus:outline-none focus:ring-2 focus:ring-indigo-500/40 ${
+                      trialDays === String(preset)
+                        ? 'border-indigo-500 bg-indigo-500/15 text-indigo-300'
+                        : 'border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
+                    }`}
+                  >
+                    {`${preset} days`}
+                  </button>
+                ))}
+                <input
+                  id="trial_days"
+                  type="number"
+                  min={0}
+                  value={trialDays}
+                  onChange={(event) => setTrialDays(event.target.value)}
+                  className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <span className="text-xs text-slate-500">custom days</span>
+              </div>
+            </div>
             <div className="flex flex-wrap items-center gap-4 md:col-span-2 lg:col-span-5">
               <button
                 type="submit"
@@ -444,6 +555,7 @@ export default function SuperAdminPage() {
               const totalPrints = usage.bw + usage.color
               const bwShare = totalPrints === 0 ? 0 : (usage.bw / totalPrints) * 100
               const colorShare = totalPrints === 0 ? 0 : 100 - bwShare
+              const validity = getValidity(shop)
               const links = [
                 { key: `${shop.id}-qr`, label: 'QR poster', path: `/s/${shop.slug}/qr` },
                 { key: `${shop.id}-upload`, label: 'Upload page', path: `/s/${shop.slug}/upload` },
@@ -454,7 +566,7 @@ export default function SuperAdminPage() {
                 <article
                   key={shop.id}
                   className={`rounded-2xl border bg-slate-900 p-5 ${
-                    shop.is_active ? 'border-slate-800' : 'border-red-500/30'
+                    shop.is_active && !validity.expired ? 'border-slate-800' : 'border-red-500/30'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
@@ -462,18 +574,23 @@ export default function SuperAdminPage() {
                       <h3 className="truncate text-base font-semibold text-white">{shop.shop_name}</h3>
                       <p className="font-mono text-sm text-slate-400">{`@${shop.slug}`}</p>
                     </div>
-                    <span
-                      className={`shrink-0 rounded-full px-3 py-1 text-xs font-semibold ${
-                        shop.is_active
-                          ? 'bg-emerald-500/15 text-emerald-400'
-                          : 'bg-red-500/15 text-red-400'
-                      }`}
-                    >
-                      {shop.is_active ? 'ACTIVE' : 'SUSPENDED'}
-                    </span>
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
+                      <span
+                        className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                          shop.is_active
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : 'bg-red-500/15 text-red-400'
+                        }`}
+                      >
+                        {shop.is_active ? 'ACTIVE' : 'SUSPENDED'}
+                      </span>
+                      <span className={`rounded-full px-3 py-1 text-xs font-semibold ${validity.tone}`}>
+                        {validity.label}
+                      </span>
+                    </div>
                   </div>
 
-                  <dl className="mt-4 grid grid-cols-3 gap-3 text-sm">
+                  <dl className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
                     <div>
                       <dt className="text-xs text-slate-500">Owner</dt>
                       <dd className="truncate text-slate-200">{shop.owner_name ?? 'Not set'}</dd>
@@ -486,7 +603,43 @@ export default function SuperAdminPage() {
                       <dt className="text-xs text-slate-500">Subscription</dt>
                       <dd className="text-slate-200">{`₹${shop.monthly_fee}/mo`}</dd>
                     </div>
+                    <div>
+                      <dt className="text-xs text-slate-500">Valid until</dt>
+                      <dd className={validity.expired ? 'text-red-300' : 'text-slate-200'}>
+                        {validity.dateText}
+                      </dd>
+                    </div>
                   </dl>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    <CalendarDays className="h-4 w-4 text-slate-500" />
+                    <button
+                      type="button"
+                      onClick={() => void handleExtend(shop, 7)}
+                      disabled={extendingKey !== null}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-indigo-500 hover:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {extendingKey === `${shop.id}-7` ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" />
+                      )}
+                      Extend 7 Days
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExtend(shop, 30)}
+                      disabled={extendingKey !== null}
+                      className="flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {extendingKey === `${shop.id}-30` ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" />
+                      )}
+                      Extend 30 Days
+                    </button>
+                  </div>
 
                   <div className="mt-5 rounded-xl border border-slate-800 bg-slate-950 p-4">
                     <div className="mb-3 flex items-center justify-between">
