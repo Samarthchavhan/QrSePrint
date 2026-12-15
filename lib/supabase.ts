@@ -57,6 +57,8 @@ export interface ShopAccount {
   passcode: string;
   monthly_fee: number;
   is_active: boolean;
+  trial_days?: number;
+  valid_until?: string | null;
 }
 
 export interface PrintAnalyticRow {
