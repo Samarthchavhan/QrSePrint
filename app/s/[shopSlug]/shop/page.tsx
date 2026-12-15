@@ -32,6 +32,9 @@ const LAYOUT_GRID: Record<PageLayoutOption, { cols: number; rows: number }> = {
   '1/8': { cols: 2, rows: 4 },
 };
 
+const ORDER_TTL_MS = 60 * 60 * 1000;
+const REFRESH_INTERVAL_MS = 60 * 1000;
+
 type LiveState = 'live' | 'connecting' | 'offline';
 
 function isPdfFile(file: PrintOrderFile): boolean {
@@ -51,6 +54,49 @@ function formatTime(value: string): string {
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function isShopExpired(shop: ShopAccount | null): boolean {
+  if (!shop || !shop.valid_until) return false;
+  const validTime = new Date(shop.valid_until).getTime();
+  return Number.isFinite(validTime) && validTime <= Date.now();
+}
+
+function isOrderExpired(createdAt: string): boolean {
+  return Date.now() - new Date(createdAt).getTime() > ORDER_TTL_MS;
+}
+
+function pathFromUrl(url: string): string | null {
+  const marker = `/${PRINT_FILES_BUCKET}/`;
+  const index = url.indexOf(marker);
+  if (index === -1) return null;
+  const raw = url.slice(index + marker.length).split('?')[0];
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function collectPaths(files: PrintOrderFile[] | null | undefined): string[] {
+  if (!Array.isArray(files)) return [];
+  const paths: string[] = [];
+  for (const file of files) {
+    const path = file.path || (file.url ? pathFromUrl(file.url) : null);
+    if (path) paths.push(path);
+  }
+  return paths;
 }
 
 function CenterMessage({
@@ -91,33 +137,73 @@ export default function ShopPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [live, setLive] = useState<LiveState>('connecting');
+  const [, setTick] = useState<number>(0);
 
   const [completingId, setCompletingId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sheetFile, setSheetFile] = useState<PrintOrderFile | null>(null);
 
-  const loadOrders = useCallback(async (slug: string, showSpinner: boolean) => {
-    if (showSpinner) setRefreshing(true);
+  const expired = isShopExpired(shop);
+
+  const purgeExpiredOrders = useCallback(async (slug: string) => {
+    const cutoff = new Date(Date.now() - ORDER_TTL_MS).toISOString();
     const { data, error } = await supabase
       .from('print_orders')
-      .select('*')
+      .select('id, files, created_at')
       .eq('shop_slug', slug)
-      .neq('status', 'completed')
-      .order('created_at', { ascending: true });
-    if (error) {
-      setLoadError('Could not load orders. Check the internet connection and tap Refresh.');
-    } else {
-      setLoadError(null);
-      const rows = (data ?? []) as PrintOrder[];
-      setOrders(
-        rows
-          .filter((row) => row.shop_slug === slug && row.status !== 'completed')
-          .map((row) => ({ ...row, files: Array.isArray(row.files) ? row.files : [] }))
-      );
+      .lt('created_at', cutoff);
+    if (error || !data || data.length === 0) return;
+
+    const rows = data as Pick<PrintOrder, 'id' | 'files' | 'created_at'>[];
+    const paths = Array.from(new Set(rows.flatMap((row) => collectPaths(row.files))));
+
+    if (paths.length > 0) {
+      const { error: removeError } = await supabase.storage.from(PRINT_FILES_BUCKET).remove(paths);
+      if (removeError) return;
     }
-    setOrdersLoading(false);
-    setRefreshing(false);
+
+    await supabase
+      .from('print_orders')
+      .delete()
+      .in(
+        'id',
+        rows.map((row) => row.id)
+      );
   }, []);
+
+  const loadOrders = useCallback(
+    async (slug: string, showSpinner: boolean) => {
+      if (showSpinner) setRefreshing(true);
+      try {
+        await purgeExpiredOrders(slug);
+      } catch {
+        setLoadError(null);
+      }
+      const { data, error } = await supabase
+        .from('print_orders')
+        .select('*')
+        .eq('shop_slug', slug)
+        .neq('status', 'completed')
+        .order('created_at', { ascending: true });
+      if (error) {
+        setLoadError('Could not load orders. Check the internet connection and tap Refresh.');
+      } else {
+        setLoadError(null);
+        const rows = (data ?? []) as PrintOrder[];
+        setOrders(
+          rows
+            .filter(
+              (row) =>
+                row.shop_slug === slug && row.status !== 'completed' && !isOrderExpired(row.created_at)
+            )
+            .map((row) => ({ ...row, files: Array.isArray(row.files) ? row.files : [] }))
+        );
+      }
+      setOrdersLoading(false);
+      setRefreshing(false);
+    },
+    [purgeExpiredOrders]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -149,7 +235,7 @@ export default function ShopPage() {
   }, [shop]);
 
   useEffect(() => {
-    if (!shop || !authed || !shop.is_active) return;
+    if (!shop || !authed || !shop.is_active || expired) return;
     const slug = shop.slug;
     setOrdersLoading(true);
     void loadOrders(slug, false);
@@ -171,10 +257,15 @@ export default function ShopPage() {
           setLive('offline');
         }
       });
+    const timer = window.setInterval(() => {
+      setTick((value) => value + 1);
+      void loadOrders(slug, false);
+    }, REFRESH_INTERVAL_MS);
     return () => {
+      window.clearInterval(timer);
       void supabase.removeChannel(channel);
     };
-  }, [shop, authed, loadOrders]);
+  }, [shop, authed, expired, loadOrders]);
 
   useEffect(() => {
     if (!sheetFile) return;
@@ -260,7 +351,7 @@ export default function ShopPage() {
     }
 
     try {
-      const paths = order.files.map((f) => f.path).filter((p): p is string => Boolean(p));
+      const paths = collectPaths(order.files);
       if (paths.length > 0) {
         await supabase.storage.from(PRINT_FILES_BUCKET).remove(paths);
       }
@@ -300,7 +391,19 @@ export default function ShopPage() {
       <CenterMessage
         icon={<AlertTriangle className="h-7 w-7 text-amber-600" />}
         title="Subscription Paused"
-        body={`Printing for ${shop.shop_name} is paused right now. Please contact QRSEPRINT to turn it back on.`}
+        body={`Printing for ${shop.shop_name} is paused right now. Please contact Scan2Print to turn it back on.`}
+      />
+    );
+  }
+
+  if (expired) {
+    return (
+      <CenterMessage
+        icon={<AlertTriangle className="h-7 w-7 text-red-600" />}
+        title="Subscription / Free Trial Expired"
+        body={`The subscription for ${shop.shop_name} ended${
+          shop.valid_until ? ` on ${formatDate(shop.valid_until)}` : ''
+        }. Please contact Scan2Print to renew and start receiving print orders again.`}
       />
     );
   }
@@ -368,9 +471,16 @@ export default function ShopPage() {
               </div>
               <div className="min-w-0">
                 <h1 className="truncate text-base font-semibold text-slate-900">{shop.shop_name}</h1>
-                <p className="flex items-center gap-1.5 text-xs text-slate-600">
-                  <span className={`inline-block h-2 w-2 rounded-full ${liveDot}`} />
-                  {liveLabel}
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className={`inline-block h-2 w-2 rounded-full ${liveDot}`} />
+                    {liveLabel}
+                  </span>
+                  {shop.valid_until ? (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
+                      {`Valid till: ${formatDate(shop.valid_until)}`}
+                    </span>
+                  ) : null}
                 </p>
               </div>
             </div>
