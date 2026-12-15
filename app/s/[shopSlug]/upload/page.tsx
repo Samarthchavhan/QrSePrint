@@ -12,6 +12,7 @@ import {
   Minus,
   Plus,
   Send,
+  ShieldCheck,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -23,6 +24,10 @@ import type {
 } from "@/lib/supabase";
 
 type ColorMode = "BW" | "COLOR";
+
+type ShopWithValidity = ShopAccount & {
+  valid_until?: string | null;
+};
 
 type FileItem = {
   id: string;
@@ -40,6 +45,11 @@ const MAX_CODE_ATTEMPTS = 8;
 const MAX_COPIES = 99;
 const LAYOUT_OPTIONS: PageLayoutOption[] = ["1/1", "1/2", "1/4", "1/6", "1/8"];
 const COPY_PRESETS: number[] = [1, 2, 5, 10];
+
+const PRIVACY_TEXT =
+  "Privacy First: Documents auto-delete permanently within 1 hour.";
+const INACTIVE_MESSAGE =
+  "This print counter is currently inactive. Please ask the shopkeeper at the counter.";
 
 function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -77,6 +87,15 @@ function clampCopies(value: number): number {
   return Math.min(MAX_COPIES, Math.max(1, Math.round(value)));
 }
 
+function isShopUsable(shop: ShopWithValidity): boolean {
+  if (!shop.is_active) return false;
+  if (shop.valid_until) {
+    const expiry = new Date(shop.valid_until);
+    if (!Number.isNaN(expiry.getTime()) && expiry <= new Date()) return false;
+  }
+  return true;
+}
+
 function StatusCard({ title, message }: { title: string; message: string }) {
   return (
     <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-900">
@@ -91,11 +110,25 @@ function StatusCard({ title, message }: { title: string; message: string }) {
   );
 }
 
+function PrivacyBadge() {
+  return (
+    <div
+      className="flex items-start gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-3.5 text-emerald-900"
+      role="note"
+    >
+      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white">
+        <ShieldCheck className="h-5 w-5" />
+      </div>
+      <p className="text-sm font-semibold leading-snug">{PRIVACY_TEXT}</p>
+    </div>
+  );
+}
+
 export default function ShopUploadPage() {
   const params = useParams<{ shopSlug: string }>();
   const shopSlug = params?.shopSlug ?? "";
 
-  const [shop, setShop] = useState<ShopAccount | null>(null);
+  const [shop, setShop] = useState<ShopWithValidity | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -142,7 +175,7 @@ export default function ShopUploadPage() {
           setLoadError(error.message);
           setShop(null);
         } else {
-          setShop((data as ShopAccount | null) ?? null);
+          setShop((data as ShopWithValidity | null) ?? null);
         }
         setLoading(false);
       });
@@ -221,6 +254,13 @@ export default function ShopUploadPage() {
 
   const handleSubmit = async () => {
     if (!shop || submitting) return;
+
+    // Re-check validity at submit time in case the shop expired while the page was open.
+    if (!isShopUsable(shop)) {
+      setSubmitError(INACTIVE_MESSAGE);
+      return;
+    }
+
     if (items.length === 0) {
       setSubmitError("Please select at least 1 file to send.");
       return;
@@ -360,12 +400,9 @@ export default function ShopUploadPage() {
     );
   }
 
-  if (!shop.is_active) {
+  if (!isShopUsable(shop)) {
     return (
-      <StatusCard
-        title="Service Temporarily Paused"
-        message="Please contact the shop owner or QRsePrint administrator."
-      />
+      <StatusCard title="Print Counter Inactive" message={INACTIVE_MESSAGE} />
     );
   }
 
@@ -378,8 +415,11 @@ export default function ShopUploadPage() {
           {shop.shop_name}
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          QRsePrint · Upload files to print at the counter
+          Scan2Print · Upload files to print at the counter
         </p>
+        <div className="mt-4">
+          <PrivacyBadge />
+        </div>
       </header>
 
       {orderCode ? (
@@ -405,6 +445,10 @@ export default function ShopUploadPage() {
             <p className="mt-0.5 text-base font-bold text-emerald-700">
               काउंटरवर हा कोड सांगा
             </p>
+
+            <div className="mt-5 text-left">
+              <PrivacyBadge />
+            </div>
 
             <button
               type="button"
