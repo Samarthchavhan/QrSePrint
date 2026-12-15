@@ -9,7 +9,7 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "QRsePrint — Scan & Print Instantly",
+  title: "Scan2Print — Scan & Print Instantly",
   description:
     "Upload your files, get a QR code, and scan it at the print shop to print instantly.",
 };
